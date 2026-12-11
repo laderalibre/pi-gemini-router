@@ -1,0 +1,57 @@
+{
+  "name": "pi-gemini-router",
+  "version": "1.0.0",
+  "description": "Complexity router for Gemini 4 in Pi using Gemini Decision 1 (Neon -> Hydrogen) with KV-cache preservation across Google AI Ultra, Vertex AI, and Gemini API",
+  "author": "Anibal Ladera (@laderalibre)",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/laderalibre/pi-gemini-router.git"
+  },
+  "homepage": "https://github.com/laderalibre/pi-gemini-router#readme",
+  "bugs": {
+    "url": "https://github.com/laderalibre/pi-gemini-router/issues"
+  },
+  "keywords": [
+    "pi-package",
+    "pi",
+    "pi-coding-agent",
+    "gemini",
+    "gemini-4",
+    "gemini-decision-1",
+    "google-ai-ultra",
+    "vertex-ai",
+    "router"
+  ],
+  "files": [
+    "extensions/",
+    "docs/",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/gemini-router.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-ai": {
+      "optional": true
+    },
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    }
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  }
+}

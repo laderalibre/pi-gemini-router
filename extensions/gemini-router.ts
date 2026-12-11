@@ -1,0 +1,866 @@
+/**
+ * Complexity router for Gemini 4 in Pi (`gemini-router/auto`).
+ *
+ * Classifies incoming user requests with `gemini-decision-1` (`v1beta/decisions`, 0 output tokens)
+ * and routes between `gemini-4-neon` (complex planning) and `gemini-4-hydrogen` (standard / quick
+ * / implementation), preserving Gemini 4's implicit KV cache keyed by `(model, thinking_level)`.
+ *
+ * Supported providers (auto-detected via `ctx.modelRegistry` in priority order):
+ *   1. `google-ai-ultra`  (Google AI Ultra subscription in Pi)
+ *   2. `google-vertex`    (Google Cloud Vertex AI)
+ *   3. `google`           (Gemini Developer API key)
+ *
+ * Override priority with `GEMINI_ROUTER_PROVIDER=google-vertex|google-ai-ultra|google`.
+ *
+ * Classifier API key resolution (`gemini-decision-1`):
+ *   1. `GEMINI_DECISIONS_API_KEY` env var (recommended for Ultra/Vertex users so `google` chat
+ *      models are not implicitly activated)
+ *   2. `~/.config/pi/gemini-decisions-api-key`
+ *   3. `GEMINI_API_KEY` env var
+ *   4. `~/.config/pi/gemini-api-key`
+ *   5. Stored `/login google` credential via `ctx.modelRegistry.getApiKeyForProvider("google")`
+ *
+ * If no key is configured, or the classifier fails/times out, the router safely falls back to
+ * `"standard"` (`gemini-4-hydrogen`, `high`).
+ */
+
+import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import type { Api, Message, Model } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionContext, ModelRoute, ModelRouteRequest } from "@earendil-works/pi-coding-agent";
+
+export const PROVIDERS = ["google-ai-ultra", "google-vertex", "google"] as const;
+const NEON = "gemini-4-neon";
+const HYDROGEN = "gemini-4-hydrogen";
+
+const GEMINI_DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions";
+const GEMINI_DECISION_MODEL = "gemini-decision-1";
+const DECISIONS_KEY_FILE = join(homedir(), ".config", "pi", "gemini-decisions-api-key");
+const GEMINI_API_KEY_FILE = join(homedir(), ".config", "pi", "gemini-api-key");
+const CLASSIFY_TIMEOUT_MS = 4_000;
+const NEON_CACHE_IDLE_TTL_MS = 180_000;
+const HYDROGEN_CACHE_IDLE_TTL_MS = 600_000;
+
+const EDIT_TOOLS = new Set(["edit", "write"]);
+const TIERS = ["quick", "standard", "complex"] as const;
+const GEMINI_THOUGHT_SIGNATURE_MODEL_RE = /^gemini(?:-live)?-(?:[3-9]|[1-9]\d)(?:\b|-)/i;
+const ROUTER_RESET_ENTRY_TYPE = "gemini-router-reset";
+const DEFAULT_TELEMETRY_PATH = join(homedir(), ".pi", "agent", "logs", "gemini-router-telemetry.jsonl");
+
+const COMPLEXITY_QUESTION = {
+	type: "choice",
+	instructions:
+		"Classify the current user request in `prompt`. Use the previous user message only to resolve references in the current request.",
+	criteria: {
+		quick: "Simple factual questions, greetings, status checks, or trivial one-line edits",
+		standard: "Ordinary features, SQL/data models, bug fixes, reviews, or tool-based analysis",
+		complex: "Architecture design, subtle debugging, cross-cutting refactors, or multi-step planning",
+	},
+} as const;
+
+export const SKIP_THOUGHT_SIGNATURE_VALIDATOR = "skip_thought_signature_validator";
+
+type Tier = (typeof TIERS)[number];
+type ThinkingLevel = "low" | "medium" | "high" | "xhigh";
+
+export interface RouterState {
+	phase: "planning" | "implementation";
+	tier: Tier;
+	model: string;
+	provider?: string;
+	resetEpoch?: number;
+}
+
+type RouterRequest = ModelRouteRequest<RouterState>;
+
+interface RouterProfile {
+	provider: string;
+	id: string;
+	name: string;
+	modelsByTier: Record<Tier, string>;
+	execModel: string;
+}
+
+export interface RouterDeps {
+	fetchImpl?: typeof fetch;
+	getApiKey?: (signal?: AbortSignal, ctx?: ExtensionContext) => Promise<string | undefined>;
+	preferredProvider?: string;
+	timeoutMs?: number;
+	telemetryPath?: string | null;
+	now?: () => number;
+}
+
+interface ClassifyResult {
+	tier: Tier;
+	probs?: Record<Tier, number>;
+	classifyMs: number;
+	fallback: boolean;
+	fallbackReason?: string;
+	classifier?: string;
+	promptChars?: number;
+}
+
+interface TelemetryEvent {
+	ts: string;
+	event: "route" | "provider_error";
+	sessionId?: string;
+	profile?: string;
+	provider?: string;
+	reason?: string;
+	phase?: string;
+	tier?: Tier;
+	probs?: Record<Tier, number>;
+	model?: string;
+	thinkingLevel?: ThinkingLevel;
+	classifyMs?: number;
+	classifier?: string;
+	fallback?: boolean;
+	fallbackReason?: string;
+	cachePreserved?: boolean;
+	idleMs?: number;
+	ttlExpired?: boolean;
+	compactionInvalidated?: boolean;
+	prevInputTokens?: number;
+	prevCacheRead?: number;
+	promptChars?: number;
+	status?: number;
+	retryAfter?: string;
+}
+
+// Serialized write queue so JSONL events stay ordered.
+let telemetryQueue: Promise<unknown> = Promise.resolve();
+
+function recordTelemetry(deps: RouterDeps, payload: Omit<TelemetryEvent, "ts">) {
+	if (deps.telemetryPath === null) return;
+	const target = deps.telemetryPath ?? process.env.GEMINI_ROUTER_TELEMETRY_PATH ?? DEFAULT_TELEMETRY_PATH;
+	if (!target) return;
+	const line = `${JSON.stringify({ ts: new Date().toISOString(), ...payload })}\n`;
+	telemetryQueue = telemetryQueue
+		.then(() => mkdir(dirname(target), { recursive: true }))
+		.then(() => appendFile(target, line, "utf8"))
+		.catch(() => undefined);
+}
+
+function thinkingLevelFor(state: RouterState | undefined, requestedLevel?: string): ThinkingLevel {
+	if (!state) return "low";
+	if (state.phase === "implementation") {
+		return state.tier === "quick" ? "low" : "high";
+	}
+	if (state.tier === "quick") return "low";
+	if (state.tier === "complex") {
+		return requestedLevel === "xhigh" ? "xhigh" : "high";
+	}
+	return "high";
+}
+
+export function orderedProviders(sessionPreferred?: string, envPreferred?: string): string[] {
+	const result: string[] = [];
+	for (const candidate of [sessionPreferred, envPreferred, ...PROVIDERS]) {
+		if (candidate && (PROVIDERS as readonly string[]).includes(candidate) && !result.includes(candidate)) {
+			result.push(candidate);
+		}
+	}
+	return result;
+}
+
+interface ResolvedModels {
+	provider: string;
+	complex?: Model<Api>;
+	exec?: Model<Api>;
+	singleModel?: Model<Api>;
+}
+
+function resolveProfileModels(
+	ctx: ExtensionContext,
+	profile: RouterProfile,
+	sessionPreferred?: string,
+	envPreferred?: string,
+): ResolvedModels {
+	const providers = orderedProviders(sessionPreferred, envPreferred);
+	let partial: ResolvedModels | undefined;
+
+	for (const provider of providers) {
+		const rawComplex = ctx.modelRegistry.find(provider, profile.modelsByTier.complex);
+		const rawExec = ctx.modelRegistry.find(provider, profile.execModel);
+		const complex = rawComplex && ctx.modelRegistry.hasConfiguredAuth(rawComplex) ? rawComplex : undefined;
+		const exec = rawExec && ctx.modelRegistry.hasConfiguredAuth(rawExec) ? rawExec : undefined;
+
+		if (complex && exec) {
+			return { provider, complex, exec };
+		}
+		if (!partial && (exec || complex)) {
+			partial = { provider, complex, exec, singleModel: exec ?? complex };
+		}
+	}
+
+	if (partial) return partial;
+	throw new Error(
+		`No Gemini router models (${profile.modelsByTier.complex} / ${profile.execModel}) are available for providers: ${providers.join(", ")}`,
+	);
+}
+
+function messageText(message: Message): string {
+	const content = message.content ?? "";
+	if (typeof content === "string") return content;
+	return content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
+}
+
+const SKILL_BLOCK_RE =
+	/^<skill\s+name="([^"]+)"\s+location="[^"]*">\r?\n([\s\S]*?)\r?\n<\/skill>(?:\r?\n\r?\n([\s\S]+))?$/;
+
+function summarizeSkillBody(body: string): string {
+	const lines = body
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.filter((line) => line && !line.startsWith("References are relative to "));
+	const paragraph = lines.find((line) => !line.startsWith("#") && line !== "---");
+	const chosen = paragraph ?? lines.find((line) => line.startsWith("#"))?.replace(/^#+\s*/, "") ?? "";
+	return chosen.slice(0, 220);
+}
+
+export function sanitizeSkillInvocation(text: string): string {
+	const trimmed = text.trim();
+	const match = trimmed.match(SKILL_BLOCK_RE);
+	if (!match) return text;
+	const name = match[1].trim();
+	const body = match[2] ?? "";
+	const args = match[3]?.trim() ?? "";
+	if (args) return `[skill: ${name}]\n${args}`;
+	const summary = summarizeSkillBody(body);
+	return summary ? `[skill: ${name}] ${summary}` : `[skill: ${name}]`;
+}
+
+export function recentUserText(messages: readonly Message[]): string {
+	const [current = "", previous = ""] = messages
+		.filter((message) => message.role === "user")
+		.slice(-2)
+		.reverse()
+		.map((message) => sanitizeSkillInvocation(messageText(message)));
+	if (!current.trim()) return "";
+	const prompt = current.slice(0, 16_000);
+	const prefix = "\n\nPrevious user message (context only):\n";
+	const remaining = Math.min(2_000, 16_000 - prompt.length - prefix.length);
+	return previous.trim() && remaining > 0 ? prompt + prefix + previous.slice(0, remaining) : prompt;
+}
+
+async function readKeyFile(path: string): Promise<string | undefined> {
+	try {
+		const key = (await readFile(path, "utf8")).trim();
+		return key || undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+export async function resolveDecisionsApiKey(options?: {
+	decisionsKeyFile?: string;
+	geminiKeyFile?: string;
+	ctx?: Pick<ExtensionContext, "modelRegistry">;
+}): Promise<string | undefined> {
+	const dedicatedEnv = process.env.GEMINI_DECISIONS_API_KEY?.trim();
+	if (dedicatedEnv) return dedicatedEnv;
+
+	const decisionsFileKey = await readKeyFile(options?.decisionsKeyFile ?? DECISIONS_KEY_FILE);
+	if (decisionsFileKey) return decisionsFileKey;
+
+	const sharedEnv = process.env.GEMINI_API_KEY?.trim();
+	if (sharedEnv) return sharedEnv;
+
+	const geminiFileKey = await readKeyFile(options?.geminiKeyFile ?? GEMINI_API_KEY_FILE);
+	if (geminiFileKey) return geminiFileKey;
+
+	// Supports users who authenticated via `/login google` (stored in auth.json rather than env).
+	try {
+		const registry = options?.ctx?.modelRegistry as
+			| { getApiKeyForProvider?: (provider: string) => Promise<string | undefined> }
+			| undefined;
+		const storedGoogleKey = (await registry?.getApiKeyForProvider?.("google"))?.trim();
+		if (storedGoogleKey) return storedGoogleKey;
+	} catch {
+		// Ignore credential lookup errors and fall back cleanly.
+	}
+
+	return undefined;
+}
+
+export function parseDecisionAnswer(answer: unknown): { tier: Tier; probs: Record<Tier, number> } | undefined {
+	if (!answer || typeof answer !== "object") return undefined;
+	const record = answer as { type?: unknown; probabilities?: Record<string, unknown> };
+	if (record.type !== "choice" || !record.probabilities) return undefined;
+
+	const probs = record.probabilities;
+	let sum = 0;
+	for (const tier of TIERS) {
+		const val = probs[tier];
+		if (typeof val !== "number" || !Number.isFinite(val) || val < 0 || val > 1) return undefined;
+		sum += val;
+	}
+	if (Math.abs(sum - 1) > 0.02) return undefined;
+
+	const cleanProbs: Record<Tier, number> = {
+		quick: Number((probs.quick as number).toFixed(4)),
+		standard: Number((probs.standard as number).toFixed(4)),
+		complex: Number((probs.complex as number).toFixed(4)),
+	};
+	const tier: Tier =
+		(probs.complex as number) >= 0.45 ? "complex" : (probs.quick as number) >= 0.6 ? "quick" : "standard";
+	return { tier, probs: cleanProbs };
+}
+
+export function tierFromProbabilities(answer: unknown): Tier | undefined {
+	return parseDecisionAnswer(answer)?.tier;
+}
+
+function editedThisTurn(messages: readonly Message[]): boolean {
+	const lastUser = messages.findLastIndex((message) => message.role === "user");
+	if (lastUser === -1) return false;
+	return messages
+		.slice(lastUser + 1)
+		.some(
+			(message) =>
+				message.role === "toolResult" &&
+				((EDIT_TOOLS.has(message.toolName) && !message.isError) ||
+					message.nestedCalls?.calls.some((call) => EDIT_TOOLS.has(call.name) && call.status === "ok")),
+		);
+}
+
+export async function classifyPrompt(
+	request: Pick<RouterRequest, "messages" | "signal">,
+	deps: RouterDeps = {},
+	ctx?: Pick<ExtensionContext, "modelRegistry">,
+): Promise<ClassifyResult> {
+	const t0 = Date.now();
+	const fail = (fallbackReason: string, classifyMs = Date.now() - t0, withModel = true): ClassifyResult => ({
+		tier: "standard",
+		classifyMs,
+		fallback: true,
+		fallbackReason,
+		...(withModel ? { classifier: GEMINI_DECISION_MODEL } : {}),
+	});
+
+	const prompt = recentUserText(request.messages);
+	if (!prompt) return fail("empty_prompt", 0, false);
+	const promptChars = prompt.length;
+
+	const fetchImpl = deps.fetchImpl ?? fetch;
+	const timeoutMs = deps.timeoutMs ?? CLASSIFY_TIMEOUT_MS;
+
+	const apiKey = deps.getApiKey
+		? await deps.getApiKey(request.signal, ctx as ExtensionContext | undefined)
+		: await resolveDecisionsApiKey({ ctx });
+	if (request.signal?.aborted) {
+		throw request.signal.reason ?? new DOMException("Aborted", "AbortError");
+	}
+	if (!apiKey) return fail("no_api_key");
+
+	const timeoutSignal = AbortSignal.timeout(timeoutMs);
+	const signal = request.signal ? AbortSignal.any([request.signal, timeoutSignal]) : timeoutSignal;
+
+	try {
+		const res = await fetchImpl(GEMINI_DECISIONS_URL, {
+			method: "POST",
+			redirect: "error",
+			signal,
+			headers: {
+				"content-type": "application/json",
+				"x-goog-api-key": apiKey,
+			},
+			body: JSON.stringify({
+				model: GEMINI_DECISION_MODEL,
+				input: JSON.stringify({ prompt }),
+				questions: { complexity: COMPLEXITY_QUESTION },
+			}),
+		});
+		const classifyMs = Date.now() - t0;
+
+		if (request.signal?.aborted) {
+			throw request.signal.reason ?? new Error("aborted");
+		}
+		if (!res.ok) return fail(`http_${res.status}`, classifyMs);
+
+		const data = (await res.json()) as { answers?: { complexity?: unknown } };
+		const parsed = parseDecisionAnswer(data.answers?.complexity);
+		if (!parsed) return fail("unparseable", classifyMs);
+
+		return {
+			tier: parsed.tier,
+			probs: parsed.probs,
+			classifyMs,
+			fallback: false,
+			classifier: GEMINI_DECISION_MODEL,
+			promptChars,
+		};
+	} catch (error) {
+		if (request.signal?.aborted) throw error;
+		return fail(timeoutSignal.aborted ? "timeout" : "error");
+	}
+}
+
+function currentResetEpoch(ctx: ExtensionContext): number {
+	let epoch = 0;
+	for (const entry of ctx.sessionManager.getBranch()) {
+		if (entry.type !== "custom" || entry.customType !== ROUTER_RESET_ENTRY_TYPE) continue;
+		const val = (entry.data as { epoch?: unknown } | undefined)?.epoch;
+		if (typeof val === "number" && Number.isInteger(val) && val > epoch) epoch = val;
+	}
+	return epoch;
+}
+
+function withResetEpoch(state: RouterState, epoch: number): RouterState {
+	return epoch > 0 ? { ...state, resetEpoch: epoch } : state;
+}
+
+function formatLastClassifyStatus(last: ClassifyResult | undefined): string {
+	if (!last) return "not classified yet";
+	const name = last.classifier ?? GEMINI_DECISION_MODEL;
+	if (last.fallback) {
+		const reason = last.fallbackReason ?? "fallback";
+		return `${name} fallback (${reason}, ${last.classifyMs}ms)`;
+	}
+	return `${name} ok (${last.classifyMs}ms, ${last.tier})`;
+}
+
+interface AssistantCacheSignals {
+	hasAssistant: boolean;
+	lastEndMs?: number;
+	inputTokens?: number;
+	cacheRead?: number;
+}
+
+function latestSuccessfulAssistantSignals(messages: readonly Message[]): AssistantCacheSignals {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const msg = messages[i] as Message & {
+			stopReason?: unknown;
+			timestamp?: unknown;
+			durationMs?: unknown;
+			usage?: { input?: unknown; cacheRead?: unknown };
+		};
+		if (msg.role !== "assistant") continue;
+		if (msg.stopReason === "error" || msg.stopReason === "aborted") continue;
+		const ts = typeof msg.timestamp === "number" && Number.isFinite(msg.timestamp) && msg.timestamp > 0 ? msg.timestamp : undefined;
+		const dur =
+			typeof msg.durationMs === "number" && Number.isFinite(msg.durationMs) && msg.durationMs > 0 ? msg.durationMs : 0;
+		const cacheRead =
+			typeof msg.usage?.cacheRead === "number" && Number.isFinite(msg.usage.cacheRead) ? msg.usage.cacheRead : undefined;
+		const uncached =
+			typeof msg.usage?.input === "number" && Number.isFinite(msg.usage.input) ? msg.usage.input : undefined;
+		const inputTokens =
+			uncached !== undefined || cacheRead !== undefined ? (uncached ?? 0) + (cacheRead ?? 0) : undefined;
+		return {
+			hasAssistant: true,
+			lastEndMs: ts !== undefined ? ts + dur : undefined,
+			inputTokens,
+			cacheRead,
+		};
+	}
+	return { hasAssistant: false };
+}
+
+function hasCacheInvalidationInBranch(ctx: ExtensionContext): boolean {
+	const branch = ctx.sessionManager.getBranch() as Array<{
+		type?: unknown;
+		message?: { role?: unknown; stopReason?: unknown };
+	}>;
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i];
+		if (!entry || typeof entry !== "object") continue;
+		if (entry.type === "compaction" || entry.type === "branch_summary") return true;
+		if (entry.type === "message" && entry.message?.role === "assistant") {
+			if (entry.message.stopReason !== "error" && entry.message.stopReason !== "aborted") return false;
+		}
+	}
+	return false;
+}
+
+function formatRetryAfter(retryAfter: string): string {
+	const trimmed = retryAfter.trim();
+	return /^\d+$/.test(trimmed) ? `${trimmed}s` : trimmed;
+}
+
+function registerGeminiRouter(
+	pi: ExtensionAPI,
+	profile: RouterProfile,
+	deps: RouterDeps,
+	onClassify: (result: ClassifyResult) => void,
+	onRouterUsed: () => void,
+) {
+	const complexModelId = profile.modelsByTier.complex;
+
+	pi.registerVirtualModel<RouterState>({
+		provider: profile.provider,
+		id: profile.id,
+		name: profile.name,
+		thinkingLevels: ["low", "medium", "high", "xhigh"],
+		contextWindow: 1_048_576,
+		maxTokens: 65_536,
+		async route(request, ctx) {
+			onRouterUsed();
+			const { hasAssistant, lastEndMs, inputTokens, cacheRead } = latestSuccessfulAssistantSignals(request.messages);
+			const nowMs = deps.now ? deps.now() : Date.now();
+			const idleMs = lastEndMs !== undefined && nowMs >= lastEndMs ? nowMs - lastEndMs : undefined;
+			const compacted = hasCacheInvalidationInBranch(ctx);
+			const neonCacheWarm =
+				hasAssistant && !compacted && (idleMs === undefined || idleMs < NEON_CACHE_IDLE_TTL_MS);
+			const hydroCacheWarm =
+				hasAssistant && !compacted && (idleMs === undefined || idleMs < HYDROGEN_CACHE_IDLE_TTL_MS);
+
+			const emit = (
+				model: Model<Api>,
+				state?: RouterState,
+				thinkingLevel: ThinkingLevel = thinkingLevelFor(state, request.thinkingLevel),
+				extra: Partial<TelemetryEvent> = {},
+			): ModelRoute<RouterState> => {
+				const sessionId = ctx.sessionManager.getSessionId?.();
+				recordTelemetry(deps, {
+					event: "route",
+					...(sessionId ? { sessionId } : {}),
+					profile: `${profile.provider}/${profile.id}`,
+					provider: model.provider,
+					reason: request.reason,
+					phase: state?.phase ?? (request.reason === "direct" ? "direct" : undefined),
+					tier: state?.tier,
+					model: model.id,
+					thinkingLevel,
+					...(idleMs !== undefined ? { idleMs } : {}),
+					...(inputTokens !== undefined ? { prevInputTokens: inputTokens } : {}),
+					...(cacheRead !== undefined ? { prevCacheRead: cacheRead } : {}),
+					...extra,
+				});
+				return { model, thinkingLevel, state };
+			};
+
+			const sessionPreferred = request.state?.provider ?? request.previous?.model?.provider;
+			const envPreferred = deps.preferredProvider ?? process.env.GEMINI_ROUTER_PROVIDER?.trim();
+			const resolved = resolveProfileModels(ctx, profile, sessionPreferred, envPreferred);
+
+			if (resolved.singleModel) {
+				const thinking: ThinkingLevel =
+					request.reason === "direct"
+						? "low"
+						: resolved.singleModel.id === complexModelId && request.thinkingLevel === "xhigh"
+							? "xhigh"
+							: "high";
+				return emit(resolved.singleModel, undefined, thinking);
+			}
+
+			const execModel = resolved.exec!;
+			const complexModel = resolved.complex!;
+			const modelForId = (id: string) => (id === complexModelId ? complexModel : execModel);
+
+			if (request.reason === "direct") return emit(execModel, undefined, "low");
+
+			const epoch = currentResetEpoch(ctx);
+			const state = request.state;
+			const resetRequested = epoch > (state?.resetEpoch ?? 0);
+			const validState =
+				!resetRequested &&
+				state &&
+				(state.phase === "implementation"
+					? state.model === profile.execModel
+					: state.phase === "planning" && profile.modelsByTier[state.tier] === state.model);
+
+			const plan = (tier: Tier, extra?: Partial<TelemetryEvent>) => {
+				const model = profile.modelsByTier[tier];
+				const next = withResetEpoch({ phase: "planning", tier, model, provider: resolved.provider }, epoch);
+				return emit(modelForId(model), next, undefined, extra);
+			};
+			const classify = async () => {
+				const result = await classifyPrompt(request, deps, ctx);
+				onClassify(result);
+				const { tier, probs, classifyMs, classifier, fallback, fallbackReason, promptChars } = result;
+				return {
+					tier,
+					meta: {
+						classifyMs,
+						classifier,
+						fallback,
+						fallbackReason,
+						...(probs ? { probs } : {}),
+						...(promptChars !== undefined ? { promptChars } : {}),
+					},
+				};
+			};
+
+			const stickyThinking = (modelId: string, desired: ThinkingLevel): ThinkingLevel => {
+				const prevThinking = request.previous?.thinkingLevel as ThinkingLevel | undefined;
+				if (
+					!resetRequested &&
+					prevThinking &&
+					prevThinking !== desired &&
+					request.previous?.model?.id === modelId &&
+					(PROVIDERS as readonly string[]).includes(request.previous.model.provider) &&
+					!(modelId === profile.execModel && prevThinking === "low" && desired === "high")
+				) {
+					return prevThinking;
+				}
+				return desired;
+			};
+
+			if (!validState) {
+				const prev = request.previous?.model;
+				const sameProvider = Boolean(prev && (PROVIDERS as readonly string[]).includes(prev.provider));
+				if (!resetRequested && sameProvider && prev!.id === complexModelId && neonCacheWarm) {
+					const next = withResetEpoch(
+						{ phase: "planning", tier: "complex", model: complexModelId, provider: resolved.provider },
+						epoch,
+					);
+					const activeLevel = thinkingLevelFor(next, request.thinkingLevel);
+					const level =
+						request.reason === "user" && request.previous?.thinkingLevel === "xhigh" && activeLevel !== "xhigh"
+							? activeLevel
+							: stickyThinking(complexModelId, activeLevel);
+					return emit(complexModel, next, level, level !== activeLevel ? { cachePreserved: true } : {});
+				}
+				const { tier, meta } = await classify();
+				const coldMeta =
+					!resetRequested && sameProvider && prev!.id === complexModelId && !neonCacheWarm && hasAssistant
+						? { ...meta, ...(compacted ? { compactionInvalidated: true } : { ttlExpired: true }) }
+						: meta;
+				const prevHydroWarmHigh =
+					!resetRequested &&
+					sameProvider &&
+					prev!.id === profile.execModel &&
+					request.previous?.thinkingLevel === "high" &&
+					hydroCacheWarm;
+				if (tier === "quick" && prevHydroWarmHigh) {
+					return plan("standard", { ...coldMeta, cachePreserved: true });
+				}
+				return plan(tier, coldMeta);
+			}
+
+			if (request.reason === "retry") {
+				return emit(
+					modelForId(state.model),
+					request.state,
+					stickyThinking(state.model, thinkingLevelFor(state, request.thinkingLevel)),
+				);
+			}
+
+			if (request.reason === "user") {
+				if (state.model !== profile.execModel) {
+					if (!neonCacheWarm) {
+						const { tier, meta } = await classify();
+						return plan(tier, {
+							...meta,
+							...(hasAssistant ? (compacted ? { compactionInvalidated: true } : { ttlExpired: true }) : {}),
+						});
+					}
+					const activeLevel = thinkingLevelFor(state, request.thinkingLevel);
+					// Respect explicit opt-in (`xhigh`) or explicit step-down from `xhigh` back to `high`.
+					const level =
+						activeLevel === "xhigh" || request.previous?.thinkingLevel === "xhigh"
+							? activeLevel
+							: stickyThinking(state.model, activeLevel);
+					return emit(
+						complexModel,
+						request.state,
+						level,
+						level !== activeLevel ? { cachePreserved: true } : {},
+					);
+				}
+				const { tier, meta } = await classify();
+				// Gemini 4 KV cache is keyed by (model, thinking_level): keep Hydrogen warm at `high`
+				// on quick follow-ups instead of dropping to `low` and invalidating the prefix.
+				const keepWarmHigh = tier === "quick" && state.tier !== "quick" && hydroCacheWarm;
+				const effectiveTier: Tier = keepWarmHigh ? "standard" : tier;
+				const extra = keepWarmHigh
+					? { ...meta, cachePreserved: true }
+					: tier === "quick" && state.tier !== "quick" && !hydroCacheWarm && hasAssistant
+						? { ...meta, ...(compacted ? { compactionInvalidated: true } : { ttlExpired: true }) }
+						: meta;
+				if (
+					state.phase === "planning" &&
+					state.tier === effectiveTier &&
+					state.model === profile.modelsByTier[effectiveTier] &&
+					state.provider === resolved.provider &&
+					(state.resetEpoch ?? 0) === epoch
+				) {
+					return emit(modelForId(state.model), request.state, undefined, extra);
+				}
+				return plan(effectiveTier, extra);
+			}
+
+			if (state.phase === "planning" && state.model !== profile.execModel && editedThisTurn(request.messages)) {
+				const nextState: RouterState = {
+					phase: "implementation",
+					tier: state.tier,
+					model: profile.execModel,
+					provider: resolved.provider,
+				};
+				return emit(execModel, withResetEpoch(nextState, epoch));
+			}
+
+			return emit(
+				modelForId(state.model),
+				request.state,
+				stickyThinking(state.model, thinkingLevelFor(state, request.thinkingLevel)),
+			);
+		},
+	});
+}
+
+const AUTO_CONFIG = {
+	id: "auto",
+	name: "Auto Gemini (Neon -> Hydrogen)",
+	modelsByTier: {
+		complex: NEON,
+		standard: HYDROGEN,
+		quick: HYDROGEN,
+	},
+	execModel: HYDROGEN,
+} as const;
+
+function isGeminiThoughtSignatureModel(modelId: unknown): boolean {
+	return typeof modelId === "string" && GEMINI_THOUGHT_SIGNATURE_MODEL_RE.test(modelId.trim());
+}
+
+/**
+ * Workaround for `google-vertex` and `google` (`google-generative-ai`) in `@earendil-works/pi-ai`:
+ * when switching between Gemini 3+/4+ models in the same conversation (e.g. neon -> hydrogen after
+ * edit/write), `pi-ai` strips `thoughtSignature` from prior `functionCall` parts, causing HTTP 400.
+ * `google-ai-ultra` (`google-interactions`) uses `input` instead of `contents` and handles this
+ * natively, so it passes through untouched.
+ */
+export function ensureGeminiThoughtSignatures(payload: unknown): unknown {
+	if (!payload || typeof payload !== "object") return undefined;
+	const record = payload as { model?: unknown; contents?: unknown };
+	if (!isGeminiThoughtSignatureModel(record.model) || !Array.isArray(record.contents)) {
+		return undefined;
+	}
+
+	let changed = false;
+	const nextContents = record.contents.map((content) => {
+		if (!content || typeof content !== "object") return content;
+		const entry = content as { role?: unknown; parts?: unknown };
+		if (entry.role !== "model" || !Array.isArray(entry.parts)) return content;
+
+		const parts = entry.parts as Array<Record<string, unknown> | null | undefined>;
+		const firstFcIdx = parts.findIndex((part) =>
+			Boolean(part && typeof part === "object" && "functionCall" in part && part.functionCall),
+		);
+		if (firstFcIdx === -1) return content;
+
+		const hasSignature = parts.some(
+			(part) =>
+				Boolean(part && typeof part === "object" && "functionCall" in part && part.functionCall) &&
+				typeof part?.thoughtSignature === "string" &&
+				part.thoughtSignature.length > 0,
+		);
+		if (hasSignature) return content;
+
+		changed = true;
+		const nextParts = parts.map((part, idx) =>
+			idx === firstFcIdx ? { ...part, thoughtSignature: SKIP_THOUGHT_SIGNATURE_VALIDATOR } : part,
+		);
+		return { ...entry, parts: nextParts };
+	});
+
+	return changed ? { ...record, contents: nextContents } : undefined;
+}
+
+function lastAssistantModel(ctx: ExtensionContext): string | undefined {
+	for (const entry of ctx.sessionManager.getBranch().toReversed()) {
+		if (entry.type === "message" && entry.message.role === "assistant") {
+			return `${entry.message.provider}/${entry.message.model}`;
+		}
+	}
+	return undefined;
+}
+
+export function registerRouterExtension(pi: ExtensionAPI, deps: RouterDeps = {}) {
+	let lastClassify: ClassifyResult | undefined;
+	let routerUsedInSession = false;
+	let hasErrorStatus = false;
+
+	registerGeminiRouter(
+		pi,
+		{ ...AUTO_CONFIG, provider: "gemini-router" },
+		deps,
+		(result) => {
+			lastClassify = result;
+		},
+		() => {
+			routerUsedInSession = true;
+		},
+	);
+
+	pi.on("before_provider_request", (event, ctx) => {
+		if (ctx.model?.provider !== "gemini-router" && !routerUsedInSession) return undefined;
+		return ensureGeminiThoughtSignatures(event.payload);
+	});
+
+	pi.on("after_provider_response", (event, ctx) => {
+		if (ctx.model?.provider !== "gemini-router") return;
+		if (event.status >= 400) {
+			const retryAfter = event.headers["retry-after"];
+			const sessionId = ctx.sessionManager?.getSessionId?.();
+			recordTelemetry(deps, {
+				event: "provider_error",
+				...(sessionId ? { sessionId } : {}),
+				profile: `${ctx.model.provider}/${ctx.model.id}`,
+				status: event.status,
+				...(retryAfter ? { retryAfter } : {}),
+			});
+			if (ctx.hasUI) {
+				const suffix = retryAfter ? ` (retry-after: ${formatRetryAfter(retryAfter)})` : "";
+				ctx.ui.setStatus("gemini-router", `HTTP ${event.status}${suffix}`);
+				hasErrorStatus = true;
+			}
+			return;
+		}
+		if (ctx.hasUI && hasErrorStatus) {
+			ctx.ui.setStatus("gemini-router", undefined);
+			hasErrorStatus = false;
+		}
+	});
+
+	// `google-vertex` and `google` only invoke `after_provider_response` on error retries,
+	// so clear any active error status once a turn succeeds.
+	pi.on("message_end", (event, ctx) => {
+		if (!hasErrorStatus || ctx.model?.provider !== "gemini-router") return;
+		const msg = event.message as { role?: unknown; stopReason?: unknown };
+		if (msg.role === "assistant" && msg.stopReason !== "error" && msg.stopReason !== "aborted") {
+			if (ctx.hasUI) ctx.ui.setStatus("gemini-router", undefined);
+			hasErrorStatus = false;
+		}
+	});
+
+	pi.registerCommand("router", {
+		description: "Control Gemini router: /router reset | /router status",
+		getArgumentCompletions: (prefix: string) => {
+			const items = [
+				{ value: "reset", label: "reset — return to planning to re-classify the next turn" },
+				{ value: "status", label: "status — show selected virtual model, classifier, and last physical model" },
+			].filter((item) => item.value.startsWith(prefix.trim().toLowerCase()));
+			return items.length > 0 ? items : null;
+		},
+		handler: async (args, ctx) => {
+			const sub = args.trim().toLowerCase() || "status";
+			if (sub === "reset") {
+				const nextEpoch = currentResetEpoch(ctx) + 1;
+				pi.appendEntry(ROUTER_RESET_ENTRY_TYPE, { epoch: nextEpoch });
+				ctx.ui.notify(
+					`Router reset to planning (reset #${nextEpoch}): the next turn will re-classify.`,
+					"info",
+				);
+				return;
+			}
+			if (sub === "status") {
+				const selected = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "unknown";
+				const physical = lastAssistantModel(ctx) ?? "no turns yet";
+				const resets = currentResetEpoch(ctx);
+				ctx.ui.notify(
+					`Router: ${selected} | last physical: ${physical} | classifier: ${formatLastClassifyStatus(lastClassify)} | resets: ${resets}`,
+					"info",
+				);
+				return;
+			}
+			ctx.ui.notify("Usage: /router reset | /router status", "warning");
+		},
+	});
+}
+
+export default function (pi: ExtensionAPI) {
+	registerRouterExtension(pi);
+}
