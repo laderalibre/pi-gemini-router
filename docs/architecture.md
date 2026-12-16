@@ -10,18 +10,26 @@ At routing time, the extension checks `ctx.modelRegistry` in priority order:
 2. `GEMINI_ROUTER_PROVIDER` environment variable (if set to `google-ai-ultra`, `google-vertex`, or `google`)
 3. Default order: `google-ai-ultra` → `google-vertex` → `google`
 
-If only one of `gemini-4-neon` or `gemini-4-hydrogen` is authenticated, the router skips `gemini-decision-1` and dispatches directly to that model.
+If only one of `gemini-4-neon` or `gemini-4-hydrogen` is authenticated, the router skips classification and dispatches directly to that model.
 
-## 2. Classification with `gemini-decision-1`
+## 2. Classification with the Decisions API
 
 For new user turns that require classification:
 - Extracts only the latest user message (up to 16,000 chars) and up to 2,000 chars of the previous user message for pronoun/reference resolution.
 - Summarizes leading Pi `<skill name="...">...</skill>` wrappers to `[skill: <name>] <args-or-summary>` so invoking a skill does not flood the classifier with skill instructions.
 - Never includes assistant messages, tool calls, or tool results.
-- Sends a single `choice` question to `POST https://generativelanguage.googleapis.com/v1beta/decisions`:
-  - `complex >= 0.45` → `complex` (`gemini-4-neon`)
-  - `quick >= 0.60` → `quick` (`gemini-4-hydrogen`)
-  - otherwise → `standard` (`gemini-4-hydrogen`)
+- Sends a single `choice` question to one of two endpoints:
+
+| Inference provider | Endpoint | Model | `complex` | `quick` |
+|---|---|---|---|---|
+| `google-vertex` with ADC | `https://aiplatform.googleapis.com/v1beta1/projects/PROJECT/locations/global/decisions` | `gemini-decision-2` | `>= 0.40` | `>= 0.60` |
+| `google-ai-ultra`, `google`, or `google-vertex` with an API key | `https://generativelanguage.googleapis.com/v1beta/decisions` | `gemini-decision-1` | `>= 0.45` | `>= 0.60` |
+
+Anything below both thresholds is `standard` (`gemini-4-hydrogen`). With `GOOGLE_CLOUD_LOCATION=us` or `eu` the matching multi-region endpoint is used; any other location uses `global`.
+
+The two models are calibrated differently. On 150 real prompts, `0.40` kept the same number of `complex` turns as `gemini-decision-1` (29) and the same tier on 121 of them (119 with `0.45`). This measures agreement between the models, not accuracy against labels.
+
+If ADC is configured but the token or the Vertex request fails, the turn falls back to `standard`; the prompt is never re-sent to the Developer API.
 
 ## 3. State Machine & Phase Transitions
 
@@ -31,7 +39,7 @@ For new user turns that require classification:
    ├── single model available ──────────────▶ dispatch directly (no classify)
    ├── reason === "direct" ─────────────────▶ gemini-4-hydrogen (low)
    ├── Neon cache warm (<180s, no compact) ─▶ keep gemini-4-neon (no re-classify)
-   └── classify with gemini-decision-1:
+   └── classify with the Decisions API:
          ├── quick    ──▶ hydrogen (low, or high if Hydrogen cache warm <600s)
          ├── standard ──▶ hydrogen (high)
          └── complex  ──▶ neon (high, or xhigh if selected in Pi)

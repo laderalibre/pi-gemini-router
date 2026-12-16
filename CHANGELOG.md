@@ -2,6 +2,17 @@
 
 All notable changes to `pi-gemini-router` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- With `google-vertex` on Application Default Credentials, classification now runs on Vertex AI with `gemini-decision-2` (Preview), using the same identity and project as inference. No AI Studio API key is needed in this mode.
+- Separate tier thresholds for `gemini-decision-2` (`complex >= 0.40`, `quick >= 0.60`).
+
+### Changed
+- With `google-vertex` on ADC, a configured Decisions API key is no longer used. Vertex API key setups, `google-ai-ultra` and `google` keep using `gemini-decision-1`.
+
+---
+
 ## [1.0.0] - 2026-12-11
 
 ### Added

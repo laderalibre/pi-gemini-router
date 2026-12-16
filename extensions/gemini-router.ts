@@ -1,7 +1,8 @@
 /**
  * Complexity router for Gemini 4 in Pi (`gemini-router/auto`).
  *
- * Classifies incoming user requests with `gemini-decision-1` (`v1beta/decisions`, 0 output tokens)
+ * Classifies incoming user requests with the Decisions API (0 output tokens): `gemini-decision-2` on
+ * Vertex AI when `google-vertex` runs on ADC, `gemini-decision-1` on the Gemini Developer API otherwise,
  * and routes between `gemini-4-neon` (complex planning) and `gemini-4-hydrogen` (standard / quick
  * / implementation), preserving Gemini 4's implicit KV cache keyed by `(model, thinking_level)`.
  *
@@ -12,7 +13,7 @@
  *
  * Override priority with `GEMINI_ROUTER_PROVIDER=google-vertex|google-ai-ultra|google`.
  *
- * Classifier API key resolution (`gemini-decision-1`):
+ * Classifier API key resolution (`gemini-decision-1`, not used with `google-vertex` + ADC):
  *   1. `GEMINI_DECISIONS_API_KEY` env var (recommended for Ultra/Vertex users so `google` chat
  *      models are not implicitly activated)
  *   2. `~/.config/pi/gemini-decisions-api-key`
@@ -24,6 +25,7 @@
  * `"standard"` (`gemini-4-hydrogen`, `high`).
  */
 
+import { createHash, createSign } from "node:crypto";
 import { appendFile, mkdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -36,6 +38,10 @@ const HYDROGEN = "gemini-4-hydrogen";
 
 const GEMINI_DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions";
 const GEMINI_DECISION_MODEL = "gemini-decision-1";
+// Vertex AI only serves `gemini-decision-2`, whose probabilities need their own thresholds.
+const VERTEX_DECISION_MODEL = "gemini-decision-2";
+const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
+const DEFAULT_ADC_FILE = join(homedir(), ".config", "gcloud", "application_default_credentials.json");
 const DECISIONS_KEY_FILE = join(homedir(), ".config", "pi", "gemini-decisions-api-key");
 const GEMINI_API_KEY_FILE = join(homedir(), ".config", "pi", "gemini-api-key");
 const CLASSIFY_TIMEOUT_MS = 4_000;
@@ -44,6 +50,12 @@ const HYDROGEN_CACHE_IDLE_TTL_MS = 600_000;
 
 const EDIT_TOOLS = new Set(["edit", "write"]);
 const TIERS = ["quick", "standard", "complex"] as const;
+interface TierThresholds {
+	complex: number;
+	quick: number;
+}
+const DEVELOPER_THRESHOLDS: TierThresholds = { complex: 0.45, quick: 0.6 };
+export const VERTEX_THRESHOLDS: TierThresholds = { complex: 0.4, quick: 0.6 };
 const GEMINI_THOUGHT_SIGNATURE_MODEL_RE = /^gemini(?:-live)?-(?:[3-9]|[1-9]\d)(?:\b|-)/i;
 const ROUTER_RESET_ENTRY_TYPE = "gemini-router-reset";
 const DEFAULT_TELEMETRY_PATH = join(homedir(), ".pi", "agent", "logs", "gemini-router-telemetry.jsonl");
@@ -86,6 +98,7 @@ export interface RouterDeps {
 	fetchImpl?: typeof fetch;
 	getApiKey?: (signal?: AbortSignal, ctx?: ExtensionContext) => Promise<string | undefined>;
 	preferredProvider?: string;
+	getVertexAccess?: (ctx?: Pick<ExtensionContext, "modelRegistry">) => Promise<VertexAccess | undefined>;
 	timeoutMs?: number;
 	telemetryPath?: string | null;
 	now?: () => number;
@@ -284,7 +297,154 @@ export async function resolveDecisionsApiKey(options?: {
 	return undefined;
 }
 
-export function parseDecisionAnswer(answer: unknown): { tier: Tier; probs: Record<Tier, number> } | undefined {
+/** Endpoint, model, headers and tier thresholds used for one classification request. */
+interface DecisionTarget {
+	url: string;
+	model: string;
+	headers: Record<string, string>;
+	thresholds: TierThresholds;
+}
+
+export interface VertexAccess {
+	project: string;
+	location?: string;
+	token: string;
+	/** Billing project header, only needed with user credentials. */
+	quotaProject?: string;
+}
+
+interface AdcFile {
+	type?: string;
+	client_email?: string;
+	private_key?: string;
+	private_key_id?: string;
+	client_id?: string;
+	client_secret?: string;
+	refresh_token?: string;
+	quota_project_id?: string;
+}
+
+const vertexTokens = new Map<string, { token: string; expiresAt: number }>();
+const pendingVertexTokens = new Map<string, Promise<string>>();
+
+function adcTokenRequest(adc: AdcFile): URLSearchParams | undefined {
+	if (adc.type === "authorized_user" && adc.client_id && adc.client_secret && adc.refresh_token) {
+		return new URLSearchParams({
+			grant_type: "refresh_token",
+			client_id: adc.client_id,
+			client_secret: adc.client_secret,
+			refresh_token: adc.refresh_token,
+		});
+	}
+	if (adc.type === "service_account" && adc.client_email && adc.private_key) {
+		const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+		const iat = Math.floor(Date.now() / 1000);
+		const header = { alg: "RS256", typ: "JWT", ...(adc.private_key_id ? { kid: adc.private_key_id } : {}) };
+		const claims = {
+			iss: adc.client_email,
+			scope: "https://www.googleapis.com/auth/cloud-platform",
+			aud: GOOGLE_TOKEN_URL,
+			iat,
+			exp: iat + 3600,
+		};
+		const unsigned = `${encode(header)}.${encode(claims)}`;
+		const signature = createSign("RSA-SHA256").update(unsigned).sign(adc.private_key, "base64url");
+		return new URLSearchParams({
+			grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+			assertion: `${unsigned}.${signature}`,
+		});
+	}
+	return undefined;
+}
+
+/**
+ * Resolves the project, location and access token Pi's `google-vertex` provider uses through ADC.
+ * Returns undefined when Vertex is not configured with ADC (e.g. a Vertex API key), so the caller
+ * can use the Gemini Developer API; throws when ADC is configured but the token cannot be issued.
+ */
+export async function resolveVertexAccess(
+	ctx?: Pick<ExtensionContext, "modelRegistry">,
+	fetchImpl: typeof fetch = fetch,
+): Promise<VertexAccess | undefined> {
+	const registry = ctx?.modelRegistry as
+		| {
+				getProviderAuth?: (
+					provider: string,
+				) => Promise<{ auth?: { apiKey?: string }; env?: Record<string, string | undefined> } | undefined>;
+		  }
+		| undefined;
+	const resolved = await registry?.getProviderAuth?.("google-vertex");
+	const apiKey = resolved?.auth?.apiKey;
+	if (apiKey && apiKey !== "gcp-vertex-credentials") return undefined;
+
+	const env = (name: string) => (resolved?.env?.[name] ?? process.env[name])?.trim() || undefined;
+	const project = env("GOOGLE_CLOUD_PROJECT") ?? env("GCLOUD_PROJECT");
+	if (!project) return undefined;
+
+	const adcPath = env("GOOGLE_APPLICATION_CREDENTIALS") ?? DEFAULT_ADC_FILE;
+	let raw: string;
+	try {
+		raw = await readFile(adcPath, "utf8");
+	} catch {
+		return undefined;
+	}
+	const adc = JSON.parse(raw) as AdcFile;
+	const access = (token: string): VertexAccess => ({
+		project,
+		location: env("GOOGLE_CLOUD_LOCATION"),
+		token,
+		...(adc.type === "authorized_user" ? { quotaProject: adc.quota_project_id ?? project } : {}),
+	});
+
+	// Keyed by file content, so a rotated key or a new login never reuses the previous token.
+	const cacheKey = createHash("sha256").update(raw).digest("hex");
+	const cached = vertexTokens.get(cacheKey);
+	if (cached && cached.expiresAt > Date.now()) return access(cached.token);
+
+	let pending = pendingVertexTokens.get(cacheKey);
+	if (!pending) {
+		const body = adcTokenRequest(adc);
+		if (!body) return undefined;
+		pending = (async () => {
+			const res = await fetchImpl(GOOGLE_TOKEN_URL, {
+				method: "POST",
+				redirect: "error",
+				body,
+				signal: AbortSignal.timeout(CLASSIFY_TIMEOUT_MS),
+			});
+			if (!res.ok) throw new Error(`token_http_${res.status}`);
+			const data = (await res.json()) as { access_token?: string; expires_in?: number };
+			if (!data.access_token) throw new Error("token_missing");
+			vertexTokens.set(cacheKey, {
+				token: data.access_token,
+				expiresAt: Date.now() + Math.max(0, (data.expires_in ?? 3600) - 300) * 1000,
+			});
+			return data.access_token;
+		})().finally(() => pendingVertexTokens.delete(cacheKey));
+		pendingVertexTokens.set(cacheKey, pending);
+	}
+	return access(await pending);
+}
+
+function vertexTarget(access: VertexAccess): DecisionTarget {
+	// The Decisions API is served on `global` and on the `us` / `eu` multi-regions only.
+	const location = access.location === "us" || access.location === "eu" ? access.location : "global";
+	const host = location === "global" ? "aiplatform.googleapis.com" : `aiplatform.${location}.rep.googleapis.com`;
+	return {
+		url: `https://${host}/v1beta1/projects/${encodeURIComponent(access.project)}/locations/${location}/decisions`,
+		model: VERTEX_DECISION_MODEL,
+		headers: {
+			authorization: `Bearer ${access.token}`,
+			...(access.quotaProject ? { "x-goog-user-project": access.quotaProject } : {}),
+		},
+		thresholds: VERTEX_THRESHOLDS,
+	};
+}
+
+export function parseDecisionAnswer(
+	answer: unknown,
+	thresholds: TierThresholds = DEVELOPER_THRESHOLDS,
+): { tier: Tier; probs: Record<Tier, number> } | undefined {
 	if (!answer || typeof answer !== "object") return undefined;
 	const record = answer as { type?: unknown; probabilities?: Record<string, unknown> };
 	if (record.type !== "choice" || !record.probabilities) return undefined;
@@ -304,7 +464,11 @@ export function parseDecisionAnswer(answer: unknown): { tier: Tier; probs: Recor
 		complex: Number((probs.complex as number).toFixed(4)),
 	};
 	const tier: Tier =
-		(probs.complex as number) >= 0.45 ? "complex" : (probs.quick as number) >= 0.6 ? "quick" : "standard";
+		(probs.complex as number) >= thresholds.complex
+			? "complex"
+			: (probs.quick as number) >= thresholds.quick
+				? "quick"
+				: "standard";
 	return { tier, probs: cleanProbs };
 }
 
@@ -329,14 +493,16 @@ export async function classifyPrompt(
 	request: Pick<RouterRequest, "messages" | "signal">,
 	deps: RouterDeps = {},
 	ctx?: Pick<ExtensionContext, "modelRegistry">,
+	provider?: string,
 ): Promise<ClassifyResult> {
 	const t0 = Date.now();
+	let classifier = GEMINI_DECISION_MODEL;
 	const fail = (fallbackReason: string, classifyMs = Date.now() - t0, withModel = true): ClassifyResult => ({
 		tier: "standard",
 		classifyMs,
 		fallback: true,
 		fallbackReason,
-		...(withModel ? { classifier: GEMINI_DECISION_MODEL } : {}),
+		...(withModel ? { classifier } : {}),
 	});
 
 	const prompt = recentUserText(request.messages);
@@ -346,28 +512,54 @@ export async function classifyPrompt(
 	const fetchImpl = deps.fetchImpl ?? fetch;
 	const timeoutMs = deps.timeoutMs ?? CLASSIFY_TIMEOUT_MS;
 
-	const apiKey = deps.getApiKey
-		? await deps.getApiKey(request.signal, ctx as ExtensionContext | undefined)
-		: await resolveDecisionsApiKey({ ctx });
-	if (request.signal?.aborted) {
-		throw request.signal.reason ?? new DOMException("Aborted", "AbortError");
-	}
-	if (!apiKey) return fail("no_api_key");
+	const throwIfAborted = () => {
+		if (request.signal?.aborted) {
+			throw request.signal.reason ?? new DOMException("Aborted", "AbortError");
+		}
+	};
 
-	const timeoutSignal = AbortSignal.timeout(timeoutMs);
+	let timeoutSignal = AbortSignal.timeout(timeoutMs);
+	let target: DecisionTarget | undefined;
+	if (provider === "google-vertex") {
+		try {
+			const access = await (deps.getVertexAccess ?? resolveVertexAccess)(ctx);
+			if (access) target = vertexTarget(access);
+		} catch {
+			// ADC is configured but failed: stay on Vertex instead of sending the prompt elsewhere.
+			throwIfAborted();
+			classifier = VERTEX_DECISION_MODEL;
+			return fail("vertex_auth");
+		}
+		throwIfAborted();
+	}
+	if (!target) {
+		const apiKey = deps.getApiKey
+			? await deps.getApiKey(request.signal, ctx as ExtensionContext | undefined)
+			: await resolveDecisionsApiKey({ ctx });
+		throwIfAborted();
+		if (!apiKey) return fail("no_api_key");
+		target = {
+			url: GEMINI_DECISIONS_URL,
+			model: GEMINI_DECISION_MODEL,
+			headers: { "x-goog-api-key": apiKey },
+			thresholds: DEVELOPER_THRESHOLDS,
+		};
+		timeoutSignal = AbortSignal.timeout(timeoutMs);
+	}
+	classifier = target.model;
 	const signal = request.signal ? AbortSignal.any([request.signal, timeoutSignal]) : timeoutSignal;
 
 	try {
-		const res = await fetchImpl(GEMINI_DECISIONS_URL, {
+		const res = await fetchImpl(target.url, {
 			method: "POST",
 			redirect: "error",
 			signal,
 			headers: {
 				"content-type": "application/json",
-				"x-goog-api-key": apiKey,
+				...target.headers,
 			},
 			body: JSON.stringify({
-				model: GEMINI_DECISION_MODEL,
+				model: target.model,
 				input: JSON.stringify({ prompt }),
 				questions: { complexity: COMPLEXITY_QUESTION },
 			}),
@@ -380,7 +572,7 @@ export async function classifyPrompt(
 		if (!res.ok) return fail(`http_${res.status}`, classifyMs);
 
 		const data = (await res.json()) as { answers?: { complexity?: unknown } };
-		const parsed = parseDecisionAnswer(data.answers?.complexity);
+		const parsed = parseDecisionAnswer(data.answers?.complexity, target.thresholds);
 		if (!parsed) return fail("unparseable", classifyMs);
 
 		return {
@@ -388,7 +580,7 @@ export async function classifyPrompt(
 			probs: parsed.probs,
 			classifyMs,
 			fallback: false,
-			classifier: GEMINI_DECISION_MODEL,
+			classifier,
 			promptChars,
 		};
 	} catch (error) {
@@ -566,7 +758,7 @@ function registerGeminiRouter(
 				return emit(modelForId(model), next, undefined, extra);
 			};
 			const classify = async () => {
-				const result = await classifyPrompt(request, deps, ctx);
+				const result = await classifyPrompt(request, deps, ctx, resolved.provider);
 				onClassify(result);
 				const { tier, probs, classifyMs, classifier, fallback, fallbackReason, promptChars } = result;
 				return {
@@ -785,6 +977,11 @@ export function registerRouterExtension(pi: ExtensionAPI, deps: RouterDeps = {})
 		},
 	);
 
+	// Issue the Vertex token ahead of the first prompt so it does not add to classification latency.
+	pi.on("session_start", (_event, ctx) => {
+		if (deps.prewarm === false || ctx.model?.provider !== "gemini-router") return;
+		void (deps.getVertexAccess ?? resolveVertexAccess)(ctx).catch(() => undefined);
+	});
 	pi.on("before_provider_request", (event, ctx) => {
 		if (ctx.model?.provider !== "gemini-router" && !routerUsedInSession) return undefined;
 		return ensureGeminiThoughtSignatures(event.payload);

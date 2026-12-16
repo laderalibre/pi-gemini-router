@@ -2,7 +2,9 @@
 
 `pi-gemini-router` uses [`gemini-decision-1`](https://aistudio.google.com/docs/models/gemini-decision-1) (`POST https://generativelanguage.googleapis.com/v1beta/decisions`) to classify request complexity (`quick`, `standard`, `complex`) before picking `gemini-4-neon` or `gemini-4-hydrogen`.
 
-Even if you run Pi models through your **Google AI Ultra** subscription (`/login google-ai-ultra`) or **Vertex AI** (`google-vertex`), the Decisions API endpoint requires a Gemini Developer API key from Google AI Studio.
+> **Using `google-vertex` with ADC?** You can skip this page: the router classifies with `gemini-decision-2` on Vertex AI using your Google Cloud credentials.
+
+If you run Pi models through your **Google AI Ultra** subscription (`/login google-ai-ultra`) or a **Vertex AI API key**, the router uses the Gemini Developer API, which requires an API key from Google AI Studio.
 
 ---
 

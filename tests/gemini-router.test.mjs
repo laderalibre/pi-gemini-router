@@ -1,7 +1,8 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createVerify, generateKeyPairSync } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -20,6 +21,7 @@ const {
 	parseDecisionAnswer,
 	recentUserText,
 	registerRouterExtension,
+	resolveVertexAccess,
 	resolveDecisionsApiKey,
 	sanitizeSkillInvocation,
 	tierFromProbabilities,
@@ -106,7 +108,13 @@ function registerAll(deps = {}) {
 		on() {},
 		registerCommand() {},
 	};
-	registerRouterExtension(pi, { telemetryPath: null, prewarm: false, getApiKey: async () => 'test-key', ...deps });
+	registerRouterExtension(pi, {
+		telemetryPath: null,
+		prewarm: false,
+		getApiKey: async () => 'test-key',
+		getVertexAccess: async () => undefined,
+		...deps,
+	});
 	return registered;
 }
 
@@ -690,6 +698,102 @@ describe('6. thoughtSignature workaround & HTTP error telemetry', () => {
 			assert.equal(events[1].status, 503);
 		} finally {
 			rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+});
+
+
+describe('Vertex AI classifier (gemini-decision-2 through ADC)', () => {
+	const messages = [userMsg('hello')];
+	const access = { project: 'my-project', location: 'us-central1', token: 'vertex-token' };
+	const noKey = async () => {
+		throw new Error('must not read the Developer API key');
+	};
+
+	test('calls the Vertex endpoint with a bearer token, its own model and thresholds', async () => {
+		let call;
+		const fetchImpl = async (url, init) => {
+			call = { url, headers: init.headers, body: JSON.parse(init.body) };
+			return decisionResponse({ quick: 0.18, standard: 0.4, complex: 0.42 });
+		};
+		const deps = { getApiKey: noKey, getVertexAccess: async () => access, fetchImpl };
+		const res = await classifyPrompt({ messages }, deps, undefined, 'google-vertex');
+		assert.equal(call.url, 'https://aiplatform.googleapis.com/v1beta1/projects/my-project/locations/global/decisions');
+		assert.equal(call.headers.authorization, 'Bearer vertex-token');
+		assert.equal(call.headers['x-goog-api-key'], undefined);
+		assert.equal(call.headers['x-goog-user-project'], undefined);
+		assert.equal(call.body.model, 'gemini-decision-2');
+		assert.equal(res.classifier, 'gemini-decision-2');
+		assert.equal(res.tier, 'complex'); // 0.42 is below the gemini-decision-1 threshold (0.45)
+
+		deps.getVertexAccess = async () => ({ ...access, location: 'eu', quotaProject: 'billing' });
+		await classifyPrompt({ messages }, deps, undefined, 'google-vertex');
+		assert.equal(call.url, 'https://aiplatform.eu.rep.googleapis.com/v1beta1/projects/my-project/locations/eu/decisions');
+		assert.equal(call.headers['x-goog-user-project'], 'billing');
+	});
+
+	test('uses the Developer API without ADC or with another provider', async () => {
+		const run = (provider, getVertexAccess) => {
+			let url;
+			return classifyPrompt(
+				{ messages },
+				{ getApiKey: async () => 'k', getVertexAccess, fetchImpl: async (u) => ((url = u), decisionResponse('quick')) },
+				undefined,
+				provider,
+			).then((res) => [url, res.classifier]);
+		};
+		const developer = ['https://generativelanguage.googleapis.com/v1beta/decisions', 'gemini-decision-1'];
+		assert.deepEqual(await run('google-vertex', async () => undefined), developer);
+		assert.deepEqual(await run('google', noKey), developer);
+	});
+
+	test('falls back to standard, without using the Developer API, when ADC or Vertex fails', async () => {
+		const run = (getVertexAccess, fetchImpl) =>
+			classifyPrompt({ messages }, { getApiKey: noKey, getVertexAccess, fetchImpl }, undefined, 'google-vertex');
+		const auth = await run(async () => {
+			throw new Error('revoked');
+		}, noKey);
+		assert.deepEqual([auth.tier, auth.fallbackReason, auth.classifier], ['standard', 'vertex_auth', 'gemini-decision-2']);
+		const http = await run(async () => access, async () => decisionResponse('quick', 403));
+		assert.deepEqual([http.tier, http.fallbackReason, http.classifier], ['standard', 'http_403', 'gemini-decision-2']);
+	});
+
+	test('resolveVertexAccess signs the service account JWT, caches the token and ignores Vertex API keys', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'router-adc-'));
+		try {
+			const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+			const adcFile = join(dir, 'adc.json');
+			const pem = privateKey.export({ type: 'pkcs8', format: 'pem' });
+			writeFileSync(adcFile, JSON.stringify({ type: 'service_account', client_email: 'sa@example.com', private_key: pem }));
+			const env = { GOOGLE_CLOUD_PROJECT: 'p', GOOGLE_CLOUD_LOCATION: 'global', GOOGLE_APPLICATION_CREDENTIALS: adcFile };
+			const ctxFor = (resolved) => ({ modelRegistry: { getProviderAuth: async () => resolved } });
+			let calls = 0;
+			const fetchImpl = async (url, init) => {
+				calls += 1;
+				assert.equal(url, 'https://oauth2.googleapis.com/token');
+				const [header, claims, signature] = init.body.get('assertion').split('.');
+				assert.ok(createVerify('RSA-SHA256').update(`${header}.${claims}`).verify(publicKey, signature, 'base64url'));
+				assert.equal(JSON.parse(Buffer.from(claims, 'base64url')).iss, 'sa@example.com');
+				return { ok: true, status: 200, json: async () => ({ access_token: 'tok', expires_in: 3600 }) };
+			};
+			const ctx = ctxFor({ auth: {}, env });
+			const both = await Promise.all([resolveVertexAccess(ctx, fetchImpl), resolveVertexAccess(ctx, fetchImpl)]);
+			await resolveVertexAccess(ctx, fetchImpl);
+			assert.deepEqual(both[0], { project: 'p', location: 'global', token: 'tok' });
+			assert.equal(calls, 1);
+			assert.equal(await resolveVertexAccess(ctxFor({ auth: { apiKey: 'vertex-key' }, env }), fetchImpl), undefined);
+
+			writeFileSync(
+				adcFile,
+				JSON.stringify({ type: 'authorized_user', client_id: 'c', client_secret: 's', refresh_token: 'r', quota_project_id: 'q' }),
+			);
+			const user = await resolveVertexAccess(ctx, async (_url, init) => {
+				assert.equal(init.body.get('grant_type'), 'refresh_token');
+				return { ok: true, status: 200, json: async () => ({ access_token: 'user-tok' }) };
+			});
+			assert.deepEqual([user.token, user.quotaProject], ['user-tok', 'q']);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
 		}
 	});
 });
