@@ -1,11 +1,11 @@
 # pi-gemini-router
 
-A complexity-aware virtual model (`gemini-router/auto`) for [Pi](https://pi.dev) that routes between **Gemini 4 Neon** and **Gemini 4 Hydrogen** using **Gemini Decision 1** (`v1beta/decisions`) — while preserving Gemini 4's implicit KV cache.
+A complexity-aware virtual model (`gemini-router/auto`) for [Pi](https://pi.dev) that routes between **Gemini 4 Neon** and **Gemini 4 Hydrogen** using Google's **Decisions API** (Gemini Decision 2 on Vertex AI, Gemini Decision 1 elsewhere) — while preserving Gemini 4's implicit KV cache.
 
 Built for all three ways to run Gemini 4 in Pi:
 
 1. **Google AI Ultra subscription** (`google-ai-ultra`) — stretch your shared monthly pilot quota by saving `gemini-4-neon` for complex planning and running routine work and implementation on `gemini-4-hydrogen`.
-2. **Google Cloud Vertex AI** (`google-vertex`) — enterprise/commercial data governance for `neon` / `hydrogen` paired with a dedicated Paid Tier Decisions API key.
+2. **Google Cloud Vertex AI** (`google-vertex`) — classification and inference both run in your Google Cloud project with the same credentials (ADC).
 3. **Gemini Developer API** (`google`) — one `GEMINI_API_KEY` (or `/login google`, backed by your Google AI Pro/Ultra monthly Cloud credits) for both routing and inference.
 
 ---
@@ -82,12 +82,15 @@ pi -e git:github.com/laderalibre/pi-gemini-router --model gemini-router/auto
    > **Why a separate variable/file?** Setting `GEMINI_API_KEY` also activates Pi's pay-as-you-go `google` provider. Using `GEMINI_DECISIONS_API_KEY` (or `~/.config/pi/gemini-decisions-api-key`) keeps your chat turns strictly on `google-ai-ultra` while only calling `gemini-decision-1` with your key. (Even if you do set `GEMINI_API_KEY`, `pi-gemini-router` still prioritizes `google-ai-ultra` over `google` by default.)
 4. Select `gemini-router/auto` with `/model` (or `pi --model gemini-router/auto`).
 
-### Mode 2: Google Cloud Vertex AI + Decisions API Key (enterprise / confidential code)
+### Mode 2: Google Cloud Vertex AI (enterprise / confidential code)
 
 1. Configure Vertex AI authentication:
    - Either ADC (`GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, and `gcloud auth application-default login` or `GOOGLE_APPLICATION_CREDENTIALS`),
    - Or a Vertex AI API key (`GOOGLE_CLOUD_API_KEY` or `/login google-vertex`).
-2. Create a Paid Tier API key in Google AI Studio for `gemini-decision-1` (under [Paid Services terms](https://ai.google.dev/gemini-api/terms#paid-services)) and store it in `GEMINI_DECISIONS_API_KEY` or `~/.config/pi/gemini-decisions-api-key`.
+2. With ADC, the router classifies with `gemini-decision-2` on Vertex AI and needs no other key. The identity needs `aiplatform.endpoints.predict` (included in `roles/aiplatform.user`). Service account keys and `gcloud auth application-default login` credentials are supported.
+   > The [Decisions API on Vertex AI](https://docs.cloud.google.com/gemini/platform/models/capabilities/decisions) is in Preview and has no data residency commitment yet, including on `us` and `eu`.
+
+   With a Vertex AI API key instead of ADC, classification still uses `gemini-decision-1`: create a Paid Tier key in Google AI Studio and store it in `GEMINI_DECISIONS_API_KEY` or `~/.config/pi/gemini-decisions-api-key`.
 3. If you also have `google-ai-ultra` logged in on the same machine, pin Vertex AI:
    ```bash
    export GEMINI_ROUTER_PROVIDER=google-vertex
@@ -107,7 +110,7 @@ pi -e git:github.com/laderalibre/pi-gemini-router --model gemini-router/auto
 
 | Environment variable | Purpose | Default |
 |---|---|---|
-| `GEMINI_DECISIONS_API_KEY` | Dedicated API key for `gemini-decision-1` | Checks `~/.config/pi/gemini-decisions-api-key`, then `GEMINI_API_KEY`, then `~/.config/pi/gemini-api-key`, then `/login google` (`auth.json`) |
+| `GEMINI_DECISIONS_API_KEY` | Dedicated API key for `gemini-decision-1` (not used with `google-vertex` + ADC) | Checks `~/.config/pi/gemini-decisions-api-key`, then `GEMINI_API_KEY`, then `~/.config/pi/gemini-api-key`, then `/login google` (`auth.json`) |
 | `GEMINI_ROUTER_PROVIDER` | Pin preferred inference provider (`google-ai-ultra`, `google-vertex`, `google`) | Auto: `google-ai-ultra` → `google-vertex` → `google` |
 | `GEMINI_ROUTER_TELEMETRY_PATH` | JSONL telemetry path (metadata only, never prompt text); set to `""` to disable | `~/.pi/agent/logs/gemini-router-telemetry.jsonl` |
 
