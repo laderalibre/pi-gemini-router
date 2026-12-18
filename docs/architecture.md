@@ -23,11 +23,11 @@ For new user turns that require classification:
 | Inference provider | Endpoint | Model | `complex` | `quick` |
 |---|---|---|---|---|
 | `google-vertex` with ADC | `https://aiplatform.googleapis.com/v1beta1/projects/PROJECT/locations/global/decisions` | `gemini-decision-2` | `>= 0.40` | `>= 0.60` |
-| `google-ai-ultra`, `google`, or `google-vertex` with an API key | `https://generativelanguage.googleapis.com/v1beta/decisions` | `gemini-decision-1` | `>= 0.45` | `>= 0.60` |
+| `google-ai-ultra`, `google`, or `google-vertex` with an API key | `https://generativelanguage.googleapis.com/v1beta/decisions` | `gemini-decision-2` | `>= 0.40` | `>= 0.60` |
 
 Anything below both thresholds is `standard` (`gemini-helium`, or `gemini-4-hydrogen` if Helium is absent). With `GOOGLE_CLOUD_LOCATION=us` or `eu` the matching multi-region endpoint is used; any other location uses `global`.
 
-The two models are calibrated differently. On 150 real prompts, `0.40` kept the same number of `complex` turns as `gemini-decision-1` (29) and the same tier on 121 of them (119 with `0.45`). This measures agreement between the models, not accuracy against labels.
+Thresholds (`complex >= 0.40`, `quick >= 0.60`) are calibrated for `gemini-decision-2` (on 150 real prompts, `0.40` matched the previous `complex` volume of `gemini-decision-1` at `0.45`).
 
 If ADC is configured but the token or the Vertex request fails, the turn falls back to `standard`; the prompt is never re-sent to the Developer API.
 

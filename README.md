@@ -1,6 +1,6 @@
 # pi-gemini-router
 
-A complexity-aware virtual model (`gemini-router/auto`) for [Pi](https://pi.dev) that routes between **Gemini 4 Neon** and **Gemini Helium** (falling back to **Gemini 4 Hydrogen** if Helium is not yet in the Pi model catalog) using Google's **Decisions API** (Gemini Decision 2 on Vertex AI, Gemini Decision 1 elsewhere) — while preserving Gemini's implicit KV cache.
+A complexity-aware virtual model (`gemini-router/auto`) for [Pi](https://pi.dev) that routes between **Gemini 4 Neon** and **Gemini Helium** (falling back to **Gemini 4 Hydrogen** if Helium is not yet in the Pi model catalog) using **[Gemini Decision 2](https://aistudio.google.com/docs/models/gemini-decision-2)** via Google's **Decisions API** — while preserving Gemini's implicit KV cache.
 
 Built for all three ways to run Gemini 4 / Helium in Pi:
 
@@ -10,11 +10,11 @@ Built for all three ways to run Gemini 4 / Helium in Pi:
 
 ---
 
-## Why route with `gemini-decision-1`?
+## Why route with `gemini-decision-2`?
 
-Google's own guidance for the [Google AI Ultra pilot in Pi](https://aistudio.google.com/docs/google-ai-plan-in-other-apps) notes that all Gemini 4 models draw from a single shared monthly third-party allowance and recommends using **Gemini 4 Hydrogen** for routine work to stretch your quota.
+Google's own guidance for the [Google AI Ultra pilot in Pi](https://aistudio.google.com/docs/google-ai-plan-in-other-apps) notes that Gemini models draw from a single shared monthly third-party allowance and recommends using lighter models (**Gemini Helium** / **Gemini 4 Hydrogen**) for routine work to stretch your quota.
 
-Instead of manually switching models with `/model` (or paying an LLM to classify every prompt), `pi-gemini-router` classifies each user turn with **[Gemini Decision 1](https://aistudio.google.com/docs/models/gemini-decision-1)**:
+Instead of manually switching models with `/model` (or paying an LLM to classify every prompt), `pi-gemini-router` classifies each user turn with **[Gemini Decision 2](https://aistudio.google.com/docs/models/gemini-decision-2)**:
 
 - **Zero output tokens:** evaluates your prompt in a single prefill pass and returns calibrated probabilities (`quick`, `standard`, `complex`).
 - **Low latency:** single prefill pass with no text or thinking decode overhead.
@@ -72,15 +72,15 @@ pi -e git:github.com/laderalibre/pi-gemini-router --model gemini-router/auto
    ```text
    /login google-ai-ultra
    ```
-2. Create an API key in [Google AI Studio](https://aistudio.google.com/apikey) for `gemini-decision-1` (Free Tier under [Unpaid Services terms](https://ai.google.dev/gemini-api/terms#unpaid-services), or Paid Tier using your monthly Ultra Cloud credits — see [docs/setup-decisions-api.md](docs/setup-decisions-api.md)).
-   > **Data terms note:** Free Tier `gemini-decision-1` requests follow Google's Unpaid Services terms (like the Ultra coding-agent pilot itself). If you work with confidential code, use Paid Tier (covered by your Ultra Cloud credits) or Vertex AI.
+2. Create an API key in [Google AI Studio](https://aistudio.google.com/apikey) for `gemini-decision-2` (Free Tier under [Unpaid Services terms](https://ai.google.dev/gemini-api/terms#unpaid-services), or Paid Tier using your monthly Ultra Cloud credits — see [docs/setup-decisions-api.md](docs/setup-decisions-api.md)).
+   > **Data terms note:** Free Tier `gemini-decision-2` requests follow Google's Unpaid Services terms (like the Ultra coding-agent pilot itself). If you work with confidential code, use Paid Tier (covered by your Ultra Cloud credits) or Vertex AI.
 3. Store it in **`GEMINI_DECISIONS_API_KEY`** (or `~/.config/pi/gemini-decisions-api-key`) instead of `GEMINI_API_KEY`:
    ```bash
    mkdir -p ~/.config/pi
    printf '%s\n' 'YOUR_DECISIONS_API_KEY' > ~/.config/pi/gemini-decisions-api-key
    chmod 600 ~/.config/pi/gemini-decisions-api-key
    ```
-   > **Why a separate variable/file?** Setting `GEMINI_API_KEY` also activates Pi's pay-as-you-go `google` provider. Using `GEMINI_DECISIONS_API_KEY` (or `~/.config/pi/gemini-decisions-api-key`) keeps your chat turns strictly on `google-ai-ultra` while only calling `gemini-decision-1` with your key. (Even if you do set `GEMINI_API_KEY`, `pi-gemini-router` still prioritizes `google-ai-ultra` over `google` by default.)
+   > **Why a separate variable/file?** Setting `GEMINI_API_KEY` also activates Pi's pay-as-you-go `google` provider. Using `GEMINI_DECISIONS_API_KEY` (or `~/.config/pi/gemini-decisions-api-key`) keeps your chat turns strictly on `google-ai-ultra` while only calling `gemini-decision-2` with your key. (Even if you do set `GEMINI_API_KEY`, `pi-gemini-router` still prioritizes `google-ai-ultra` over `google` by default.)
 4. Select `gemini-router/auto` with `/model` (or `pi --model gemini-router/auto`).
 
 ### Mode 2: Google Cloud Vertex AI (enterprise / confidential code)
@@ -91,7 +91,7 @@ pi -e git:github.com/laderalibre/pi-gemini-router --model gemini-router/auto
 2. With ADC, the router classifies with `gemini-decision-2` on Vertex AI and needs no other key. The identity needs `aiplatform.endpoints.predict` (included in `roles/aiplatform.user`). Service account keys and `gcloud auth application-default login` credentials are supported.
    > The [Decisions API on Vertex AI](https://docs.cloud.google.com/gemini/platform/models/capabilities/decisions) is in Preview and has no data residency commitment yet, including on `us` and `eu`.
 
-   With a Vertex AI API key instead of ADC, classification still uses `gemini-decision-1`: create a Paid Tier key in Google AI Studio and store it in `GEMINI_DECISIONS_API_KEY` or `~/.config/pi/gemini-decisions-api-key`.
+   With a Vertex AI API key instead of ADC, classification calls `gemini-decision-2` via the Gemini Developer API: create a Paid Tier key in Google AI Studio and store it in `GEMINI_DECISIONS_API_KEY` or `~/.config/pi/gemini-decisions-api-key`.
 3. If you also have `google-ai-ultra` logged in on the same machine, pin Vertex AI:
    ```bash
    export GEMINI_ROUTER_PROVIDER=google-vertex
@@ -100,7 +100,7 @@ pi -e git:github.com/laderalibre/pi-gemini-router --model gemini-router/auto
 ### Mode 3: Gemini Developer API Key (AI Studio / Google AI Pro or Ultra credits)
 
 1. Claim your monthly Google Cloud credits in [Google AI Studio](https://aistudio.google.com/) ($10/mo on Pro, $40/mo on Ultra 5x, $100/mo on Ultra 20x) or use an existing paid Gemini API key.
-2. Export `GEMINI_API_KEY` or run `/login google` in Pi. The router uses the same key for both `gemini-decision-1` and `google/gemini-4-neon` + `google/gemini-helium` (or `google/gemini-4-hydrogen`).
+2. Export `GEMINI_API_KEY` or run `/login google` in Pi. The router uses the same key for both `gemini-decision-2` and `google/gemini-4-neon` + `google/gemini-helium` (or `google/gemini-4-hydrogen`).
 
 ### Using `gemini-helium` on Pi v1.10.0 before it lands in the built-in catalog
 
@@ -149,7 +149,7 @@ If `pi --list-models helium` returns no matches, add `gemini-helium` to `~/.pi/a
 
 | Environment variable | Purpose | Default |
 |---|---|---|
-| `GEMINI_DECISIONS_API_KEY` | Dedicated API key for `gemini-decision-1` (not used with `google-vertex` + ADC) | Checks `~/.config/pi/gemini-decisions-api-key`, then `GEMINI_API_KEY`, then `~/.config/pi/gemini-api-key`, then `/login google` (`auth.json`) |
+| `GEMINI_DECISIONS_API_KEY` | Dedicated API key for `gemini-decision-2` on the Developer API (not used with `google-vertex` + ADC) | Checks `~/.config/pi/gemini-decisions-api-key`, then `GEMINI_API_KEY`, then `~/.config/pi/gemini-api-key`, then `/login google` (`auth.json`) |
 | `GEMINI_ROUTER_PROVIDER` | Pin preferred inference provider (`google-ai-ultra`, `google-vertex`, `google`) | Auto: `google-ai-ultra` → `google-vertex` → `google` |
 | `GEMINI_ROUTER_TELEMETRY_PATH` | JSONL telemetry path (metadata only, never prompt text); set to `""` to disable | `~/.pi/agent/logs/gemini-router-telemetry.jsonl` |
 

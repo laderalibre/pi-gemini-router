@@ -7,11 +7,11 @@ All notable changes to `pi-gemini-router` are documented in this file.
 ### Added
 - Prefer `gemini-helium` for `standard`, `quick`, `implementation`, and `direct` routing, falling back automatically to `gemini-4-hydrogen` when `gemini-helium` is not registered in Pi's model catalog.
 - Added `ensureGeminiThinkingLevel` workaround on `before_provider_request` so `gemini-helium` works on `google-vertex` and `google` in `@earendil-works/pi-ai` v1.10.0 (which otherwise sends `thinkingBudget` instead of `thinkingLevel`).
-- With `google-vertex` on Application Default Credentials, classification now runs on Vertex AI with `gemini-decision-2` (Preview), using the same identity and project as inference. No AI Studio API key is needed in this mode.
-- Separate tier thresholds for `gemini-decision-2` (`complex >= 0.40`, `quick >= 0.60`).
+- With `google-vertex` on Application Default Credentials, classification runs on Vertex AI with `gemini-decision-2` (Preview), using the same identity and project as inference. No AI Studio API key is needed in this mode.
 
 ### Changed
-- With `google-vertex` on ADC, a configured Decisions API key is no longer used. Vertex API key setups, `google-ai-ultra` and `google` keep using `gemini-decision-1`.
+- Unified classification on **`gemini-decision-2`** across both Vertex AI (ADC) and the Gemini Developer API (`v1beta/decisions`), removing `gemini-decision-1` and unifying tier thresholds in `DECISION_THRESHOLDS` (`complex >= 0.40`, `quick >= 0.60`).
+- With `google-vertex` on ADC, a configured Decisions API key is no longer used.
 
 ---
 

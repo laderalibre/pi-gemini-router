@@ -228,7 +228,7 @@ describe('3. classifyPrompt & API key resolution', () => {
 		}
 	});
 
-	test('calls v1beta/decisions with gemini-decision-1 and sends only user prompt text', async () => {
+	test('calls v1beta/decisions with gemini-decision-2 and sends only user prompt text', async () => {
 		let calls = 0;
 		const { tier, classifier, fallback, probs } = await classifyPrompt(
 			{
@@ -246,7 +246,7 @@ describe('3. classifyPrompt & API key resolution', () => {
 					assert.equal(init.method, 'POST');
 					assert.equal(init.headers['x-goog-api-key'], 'test-key');
 					const body = JSON.parse(init.body);
-					assert.equal(body.model, 'gemini-decision-1');
+					assert.equal(body.model, 'gemini-decision-2');
 					const input = JSON.parse(body.input);
 					assert.match(input.prompt, /^Go ahead\./);
 					assert.match(input.prompt, /Multi-region failover design/);
@@ -258,7 +258,7 @@ describe('3. classifyPrompt & API key resolution', () => {
 
 		assert.equal(calls, 1);
 		assert.equal(tier, 'complex');
-		assert.equal(classifier, 'gemini-decision-1');
+		assert.equal(classifier, 'gemini-decision-2');
 		assert.equal(fallback, false);
 		assert.deepEqual(probs, PROBS_BY_TIER.complex);
 	});
@@ -266,7 +266,8 @@ describe('3. classifyPrompt & API key resolution', () => {
 	test('parseDecisionAnswer applies thresholds and rejects malformed answers', () => {
 		assert.equal(tierFromProbabilities({ type: 'choice', probabilities: { quick: 0.6, standard: 0.4, complex: 0 } }), 'quick');
 		assert.equal(tierFromProbabilities({ type: 'choice', probabilities: { quick: 0.59, standard: 0.41, complex: 0 } }), 'standard');
-		assert.equal(tierFromProbabilities({ type: 'choice', probabilities: { quick: 0, standard: 0.55, complex: 0.45 } }), 'complex');
+		assert.equal(tierFromProbabilities({ type: 'choice', probabilities: { quick: 0, standard: 0.6, complex: 0.4 } }), 'complex');
+		assert.equal(tierFromProbabilities({ type: 'choice', probabilities: { quick: 0, standard: 0.61, complex: 0.39 } }), 'standard');
 		assert.deepEqual(parseDecisionAnswer({ type: 'choice', probabilities: { quick: 0.1, standard: 0.2, complex: 0.7 } }), {
 			tier: 'complex',
 			probs: { quick: 0.1, standard: 0.2, complex: 0.7 },
@@ -542,7 +543,7 @@ describe('5. State machine, KV cache preservation, and nested tool edits', () =>
 			model: { provider: 'gemini-router', id: 'auto' },
 			ui: {
 				notify(msg) {
-					assert.match(msg, /classifier: gemini-decision-1 ok \(\d+ms, quick\) \| resets: 1/);
+					assert.match(msg, /classifier: gemini-decision-2 ok \(\d+ms, quick\) \| resets: 1/);
 				},
 			},
 		});
@@ -795,7 +796,7 @@ describe('Vertex AI classifier (gemini-decision-2 through ADC)', () => {
 		assert.equal(call.headers['x-goog-user-project'], undefined);
 		assert.equal(call.body.model, 'gemini-decision-2');
 		assert.equal(res.classifier, 'gemini-decision-2');
-		assert.equal(res.tier, 'complex'); // 0.42 is below the gemini-decision-1 threshold (0.45)
+		assert.equal(res.tier, 'complex'); // 0.42 >= 0.40 (DECISION_THRESHOLDS)
 
 		deps.getVertexAccess = async () => ({ ...access, location: 'eu', quotaProject: 'billing' });
 		await classifyPrompt({ messages }, deps, undefined, 'google-vertex');
@@ -813,7 +814,7 @@ describe('Vertex AI classifier (gemini-decision-2 through ADC)', () => {
 				provider,
 			).then((res) => [url, res.classifier]);
 		};
-		const developer = ['https://generativelanguage.googleapis.com/v1beta/decisions', 'gemini-decision-1'];
+		const developer = ['https://generativelanguage.googleapis.com/v1beta/decisions', 'gemini-decision-2'];
 		assert.deepEqual(await run('google-vertex', async () => undefined), developer);
 		assert.deepEqual(await run('google', noKey), developer);
 	});

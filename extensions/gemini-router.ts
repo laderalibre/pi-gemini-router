@@ -1,8 +1,8 @@
 /**
  * Complexity router for Gemini in Pi (`gemini-router/auto`).
  *
- * Classifies incoming user requests with the Decisions API (0 output tokens): `gemini-decision-2` on
- * Vertex AI when `google-vertex` runs on ADC, `gemini-decision-1` on the Gemini Developer API otherwise,
+ * Classifies incoming user requests with `gemini-decision-2` via the Decisions API (0 output tokens):
+ * on Vertex AI when `google-vertex` runs on ADC, or on the Gemini Developer API otherwise,
  * and routes between `gemini-4-neon` (complex planning) and `gemini-helium` (standard / quick /
  * implementation, falling back to `gemini-4-hydrogen` if `gemini-helium` is not yet in the Pi model
  * catalog), preserving implicit KV caches keyed by `(model, thinking_level)`.
@@ -14,7 +14,7 @@
  *
  * Override priority with `GEMINI_ROUTER_PROVIDER=google-vertex|google-ai-ultra|google`.
  *
- * Classifier API key resolution (`gemini-decision-1`, not used with `google-vertex` + ADC):
+ * Classifier API key resolution (`gemini-decision-2` on Developer API, not used with `google-vertex` + ADC):
  *   1. `GEMINI_DECISIONS_API_KEY` env var (recommended for Ultra/Vertex users so `google` chat
  *      models are not implicitly activated)
  *   2. `~/.config/pi/gemini-decisions-api-key`
@@ -40,9 +40,7 @@ const HYDROGEN = "gemini-4-hydrogen";
 const EXEC_MODELS = [HELIUM, HYDROGEN] as const;
 
 const GEMINI_DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions";
-const GEMINI_DECISION_MODEL = "gemini-decision-1";
-// Vertex AI only serves `gemini-decision-2`, whose probabilities need their own thresholds.
-const VERTEX_DECISION_MODEL = "gemini-decision-2";
+const GEMINI_DECISION_MODEL = "gemini-decision-2";
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const DEFAULT_ADC_FILE = join(homedir(), ".config", "gcloud", "application_default_credentials.json");
 const DECISIONS_KEY_FILE = join(homedir(), ".config", "pi", "gemini-decisions-api-key");
@@ -57,8 +55,7 @@ interface TierThresholds {
 	complex: number;
 	quick: number;
 }
-const DEVELOPER_THRESHOLDS: TierThresholds = { complex: 0.45, quick: 0.6 };
-export const VERTEX_THRESHOLDS: TierThresholds = { complex: 0.4, quick: 0.6 };
+export const DECISION_THRESHOLDS: TierThresholds = { complex: 0.4, quick: 0.6 };
 const GEMINI_THOUGHT_SIGNATURE_MODEL_RE = /^gemini(?:-live)?-(?:(?:[3-9]|[1-9]\d)(?:\b|-)|helium(?:\b|-))/i;
 const GEMINI_THINKING_LEVEL_ONLY_MODEL_RE = /^gemini-helium(?:\b|-)/i;
 const ROUTER_RESET_ENTRY_TYPE = "gemini-router-reset";
@@ -442,18 +439,18 @@ function vertexTarget(access: VertexAccess): DecisionTarget {
 	const host = location === "global" ? "aiplatform.googleapis.com" : `aiplatform.${location}.rep.googleapis.com`;
 	return {
 		url: `https://${host}/v1beta1/projects/${encodeURIComponent(access.project)}/locations/${location}/decisions`,
-		model: VERTEX_DECISION_MODEL,
+		model: GEMINI_DECISION_MODEL,
 		headers: {
 			authorization: `Bearer ${access.token}`,
 			...(access.quotaProject ? { "x-goog-user-project": access.quotaProject } : {}),
 		},
-		thresholds: VERTEX_THRESHOLDS,
+		thresholds: DECISION_THRESHOLDS,
 	};
 }
 
 export function parseDecisionAnswer(
 	answer: unknown,
-	thresholds: TierThresholds = DEVELOPER_THRESHOLDS,
+	thresholds: TierThresholds = DECISION_THRESHOLDS,
 ): { tier: Tier; probs: Record<Tier, number> } | undefined {
 	if (!answer || typeof answer !== "object") return undefined;
 	const record = answer as { type?: unknown; probabilities?: Record<string, unknown> };
@@ -537,7 +534,7 @@ export async function classifyPrompt(
 		} catch {
 			// ADC is configured but failed: stay on Vertex instead of sending the prompt elsewhere.
 			throwIfAborted();
-			classifier = VERTEX_DECISION_MODEL;
+			classifier = GEMINI_DECISION_MODEL;
 			return fail("vertex_auth");
 		}
 		throwIfAborted();
@@ -552,7 +549,7 @@ export async function classifyPrompt(
 			url: GEMINI_DECISIONS_URL,
 			model: GEMINI_DECISION_MODEL,
 			headers: { "x-goog-api-key": apiKey },
-			thresholds: DEVELOPER_THRESHOLDS,
+			thresholds: DECISION_THRESHOLDS,
 		};
 		timeoutSignal = AbortSignal.timeout(timeoutMs);
 	}
