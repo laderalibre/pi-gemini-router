@@ -16,6 +16,7 @@ const LIVE = process.env.GEMINI_ROUTER_LIVE === '1';
 const {
 	SKIP_THOUGHT_SIGNATURE_VALIDATOR,
 	classifyPrompt,
+	ensureGeminiThinkingLevel,
 	ensureGeminiThoughtSignatures,
 	orderedProviders,
 	parseDecisionAnswer,
@@ -31,6 +32,7 @@ const ULTRA = 'google-ai-ultra';
 const VERTEX = 'google-vertex';
 const GOOGLE = 'google';
 const NEON = 'gemini-4-neon';
+const HELIUM = 'gemini-helium';
 const HYDROGEN = 'gemini-4-hydrogen';
 
 const userMsg = (content) => ({ role: 'user', content });
@@ -71,7 +73,7 @@ const tierClassifier = (tierOrFn, extraDeps = {}) => ({
 	...extraDeps,
 });
 
-function makeCtx(availableByProvider = { [ULTRA]: [NEON, HYDROGEN] }, branchEntries = [], authProviders) {
+function makeCtx(availableByProvider = { [ULTRA]: [NEON, HELIUM] }, branchEntries = [], authProviders) {
 	const byProvider = Array.isArray(availableByProvider)
 		? { [ULTRA]: availableByProvider }
 		: availableByProvider;
@@ -334,9 +336,9 @@ describe('4. Provider detection (google-ai-ultra / google-vertex / google) & ove
 		assert.deepEqual(orderedProviders(GOOGLE, VERTEX), [GOOGLE, VERTEX, ULTRA]);
 
 		const allAvailable = {
-			[ULTRA]: [NEON, HYDROGEN],
-			[VERTEX]: [NEON, HYDROGEN],
-			[GOOGLE]: [NEON, HYDROGEN],
+			[ULTRA]: [NEON, HELIUM],
+			[VERTEX]: [NEON, HELIUM],
+			[GOOGLE]: [NEON, HELIUM],
 		};
 
 		const defaultModels = registerAll(tierClassifier('complex'));
@@ -377,10 +379,10 @@ describe('4. Provider detection (google-ai-ultra / google-vertex / google) & ove
 
 		const single = await auto.route(
 			{ reason: 'user', messages: [userMsg('design')], thinkingLevel: 'high' },
-			makeCtx({ [GOOGLE]: [HYDROGEN] }),
+			makeCtx({ [GOOGLE]: [HELIUM] }),
 		);
 		assert.equal(single.model.provider, GOOGLE);
-		assert.equal(single.model.id, HYDROGEN);
+		assert.equal(single.model.id, HELIUM);
 		assert.equal(single.thinkingLevel, 'high');
 		assert.equal(classifyCalls, 0);
 
@@ -388,10 +390,27 @@ describe('4. Provider detection (google-ai-ultra / google-vertex / google) & ove
 			{ reason: 'direct', messages: [userMsg('compact')], thinkingLevel: 'high' },
 			makeCtx(),
 		);
-		assert.equal(direct.model.id, HYDROGEN);
+		assert.equal(direct.model.id, HELIUM);
 		assert.equal(direct.thinkingLevel, 'low');
 		assert.equal(direct.state, undefined);
 		assert.equal(classifyCalls, 0);
+	});
+
+	test('prefers gemini-helium over gemini-4-hydrogen and falls back to gemini-4-hydrogen when helium is absent', async () => {
+		const models = registerAll(tierClassifier('standard'));
+		const auto = models.get('gemini-router/auto');
+
+		const both = await auto.route(
+			{ reason: 'user', messages: [userMsg('fix bug')], thinkingLevel: 'medium' },
+			makeCtx({ [VERTEX]: [NEON, HELIUM, HYDROGEN] }),
+		);
+		assert.equal(both.model.id, HELIUM);
+
+		const legacyOnly = await auto.route(
+			{ reason: 'user', messages: [userMsg('fix bug')], thinkingLevel: 'medium' },
+			makeCtx({ [VERTEX]: [NEON, HYDROGEN] }),
+		);
+		assert.equal(legacyOnly.model.id, HYDROGEN);
 	});
 
 	test('throws a clear error when no supported provider has models configured', async () => {
@@ -440,11 +459,11 @@ describe('5. State machine, KV cache preservation, and nested tool edits', () =>
 			},
 			ctx,
 		);
-		assert.equal(afterNestedWrite.model.id, HYDROGEN);
+		assert.equal(afterNestedWrite.model.id, HELIUM);
 		assert.equal(afterNestedWrite.thinkingLevel, 'high');
-		assert.deepEqual(afterNestedWrite.state, { phase: 'implementation', tier: 'complex', model: HYDROGEN, provider: ULTRA });
+		assert.deepEqual(afterNestedWrite.state, { phase: 'implementation', tier: 'complex', model: HELIUM, provider: ULTRA });
 
-		// Follow-up standard turn stays on Hydrogen
+		// Follow-up standard turn stays on Helium
 		nextTier = 'standard';
 		const followUp = await auto.route(
 			{
@@ -455,12 +474,12 @@ describe('5. State machine, KV cache preservation, and nested tool edits', () =>
 			},
 			ctx,
 		);
-		assert.equal(followUp.model.id, HYDROGEN);
+		assert.equal(followUp.model.id, HELIUM);
 		assert.equal(followUp.thinkingLevel, 'high');
 		assert.equal(classifyCalls, 2);
 	});
 
-	test('preserves warm Hydrogen high KV cache across quick follow-ups until /router reset or TTL expiry', async () => {
+	test('preserves warm Helium high KV cache across quick follow-ups until /router reset or TTL expiry', async () => {
 		let nowMs = 1_000_000;
 		let nextTier = 'standard';
 		const branchEntries = [];
@@ -485,11 +504,11 @@ describe('5. State machine, KV cache preservation, and nested tool edits', () =>
 			...tierClassifier(() => nextTier),
 		});
 
-		const ctx = { ...makeCtx({ [ULTRA]: [NEON, HYDROGEN] }, branchEntries), ui: { notify() {} } };
+		const ctx = { ...makeCtx({ [ULTRA]: [NEON, HELIUM] }, branchEntries), ui: { notify() {} } };
 		const auto = models.get('gemini-router/auto');
 
 		const r1 = await auto.route({ reason: 'user', messages: [userMsg('fix bug')], thinkingLevel: 'medium' }, ctx);
-		assert.equal(r1.model.id, HYDROGEN);
+		assert.equal(r1.model.id, HELIUM);
 		assert.equal(r1.thinkingLevel, 'high');
 
 		// Quick follow-up within 10 min keeps high + same state reference
@@ -508,7 +527,7 @@ describe('5. State machine, KV cache preservation, and nested tool edits', () =>
 			},
 			ctx,
 		);
-		assert.equal(r2.model.id, HYDROGEN);
+		assert.equal(r2.model.id, HELIUM);
 		assert.equal(r2.thinkingLevel, 'high');
 		assert.equal(r2.state, r1.state);
 
@@ -558,22 +577,22 @@ describe('5. State machine, KV cache preservation, and nested tool edits', () =>
 		assert.equal(rHot.model.id, NEON);
 		assert.equal(classifyCalls, 1);
 
-		// >= 180s since assistant finished -> re-classifies and drops to Hydrogen/low
+		// >= 180s since assistant finished -> re-classifies and drops to Helium/low
 		nowMs = 1_380_000;
 		const rCold = await auto.route({ reason: 'user', messages: msgsHot, state: r1.state, thinkingLevel: 'medium' }, makeCtx());
 		assert.equal(classifyCalls, 2);
-		assert.equal(rCold.model.id, HYDROGEN);
+		assert.equal(rCold.model.id, HELIUM);
 		assert.equal(rCold.thinkingLevel, 'low');
 
 		// Compaction invalidates Neon cache even when idleMs < 180s
 		nowMs = 1_200_000;
-		const compactedCtx = makeCtx({ [ULTRA]: [NEON, HYDROGEN] }, [
+		const compactedCtx = makeCtx({ [ULTRA]: [NEON, HELIUM] }, [
 			{ type: 'message', message: { role: 'assistant', stopReason: 'stop' } },
 			{ type: 'compaction', summary: 'summary' },
 		]);
 		const rCompacted = await auto.route({ reason: 'user', messages: msgsHot, state: r1.state, thinkingLevel: 'medium' }, compactedCtx);
 		assert.equal(classifyCalls, 3);
-		assert.equal(rCompacted.model.id, HYDROGEN);
+		assert.equal(rCompacted.model.id, HELIUM);
 
 		// Failed first turn (no successful assistant message yet) is never considered warm cache
 		const failedTurnMsgs = [
@@ -586,7 +605,7 @@ describe('5. State machine, KV cache preservation, and nested tool edits', () =>
 			makeCtx(),
 		);
 		assert.equal(classifyCalls, 4);
-		assert.equal(rAfterFailedTurn.model.id, HYDROGEN);
+		assert.equal(rAfterFailedTurn.model.id, HELIUM);
 
 		// User lowering thinkingLevel from xhigh back to high/medium on Neon is honored when cache is warm
 		nextTier = 'complex';
@@ -611,34 +630,86 @@ describe('5. State machine, KV cache preservation, and nested tool edits', () =>
 	});
 });
 
-describe('6. thoughtSignature workaround & HTTP error telemetry', () => {
-	test('injects skip_thought_signature_validator for google-vertex/google contents payloads and leaves google-ai-ultra input payloads untouched', () => {
-		const vertexPayload = {
-			model: HYDROGEN,
-			contents: [
-				{ role: 'user', parts: [{ text: 'run tools' }] },
-				{
-					role: 'model',
-					parts: [
-						{ functionCall: { name: 'read', args: { path: 'a' }, id: 'c1' } },
-						{ functionCall: { name: 'write', args: { path: 'b' }, id: 'c2' } },
-					],
-				},
-			],
-		};
-		const snapshot = structuredClone(vertexPayload);
-		const patched = ensureGeminiThoughtSignatures(vertexPayload);
-		assert.deepEqual(vertexPayload, snapshot);
-		assert.equal(patched.contents[1].parts[0].thoughtSignature, SKIP_THOUGHT_SIGNATURE_VALIDATOR);
-		assert.equal(patched.contents[1].parts[1].thoughtSignature, undefined);
+describe('6. thoughtSignature & thinkingLevel workarounds + HTTP error telemetry', () => {
+	test('injects skip_thought_signature_validator for gemini-helium and gemini-4 contents payloads and leaves google-ai-ultra input payloads untouched', () => {
+		for (const modelId of [HELIUM, HYDROGEN]) {
+			const vertexPayload = {
+				model: modelId,
+				contents: [
+					{ role: 'user', parts: [{ text: 'run tools' }] },
+					{
+						role: 'model',
+						parts: [
+							{ functionCall: { name: 'read', args: { path: 'a' }, id: 'c1' } },
+							{ functionCall: { name: 'write', args: { path: 'b' }, id: 'c2' } },
+						],
+					},
+				],
+			};
+			const snapshot = structuredClone(vertexPayload);
+			const patched = ensureGeminiThoughtSignatures(vertexPayload);
+			assert.deepEqual(vertexPayload, snapshot);
+			assert.equal(patched.contents[1].parts[0].thoughtSignature, SKIP_THOUGHT_SIGNATURE_VALIDATOR);
+			assert.equal(patched.contents[1].parts[1].thoughtSignature, undefined);
+		}
 
 		// google-ai-ultra (google-interactions) uses `input` instead of `contents`
 		const ultraPayload = {
-			model: HYDROGEN,
+			model: HELIUM,
 			store: false,
 			input: [{ type: 'thought', signature: SKIP_THOUGHT_SIGNATURE_VALIDATOR }],
 		};
 		assert.equal(ensureGeminiThoughtSignatures(ultraPayload), undefined);
+	});
+
+	test('rewrites thinkingBudget to thinkingLevel for gemini-helium when pi-ai sends budgetTokens, and leaves native thinkingLevel untouched', async () => {
+		const handlers = new Map();
+		const models = new Map();
+		const pi = {
+			registerVirtualModel(def) {
+				models.set(`${def.provider}/${def.id}`, def);
+			},
+			on(event, fn) {
+				handlers.set(event, fn);
+			},
+			registerCommand() {},
+		};
+		registerRouterExtension(pi, { telemetryPath: null, prewarm: false, ...tierClassifier('quick') });
+
+		const auto = models.get('gemini-router/auto');
+		await auto.route({ reason: 'user', messages: [userMsg('hi')], thinkingLevel: 'medium' }, makeCtx({ [VERTEX]: [NEON, HELIUM] }));
+
+		const beforeReq = handlers.get('before_provider_request');
+		const vertexHeliumPayload = {
+			model: HELIUM,
+			contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+			config: { thinkingConfig: { includeThoughts: true, thinkingBudget: -1 } },
+		};
+		const snapshot = structuredClone(vertexHeliumPayload);
+		const patched = beforeReq(
+			{ type: 'before_provider_request', payload: vertexHeliumPayload },
+			{ model: { provider: 'gemini-router', id: 'auto' } },
+		);
+		assert.deepEqual(vertexHeliumPayload, snapshot);
+		assert.equal(patched.config.thinkingConfig.thinkingLevel, 'LOW');
+		assert.equal('thinkingBudget' in patched.config.thinkingConfig, false);
+
+		// Already-native thinkingLevel passes through untouched
+		assert.equal(
+			ensureGeminiThinkingLevel({
+				model: HELIUM,
+				config: { thinkingConfig: { includeThoughts: true, thinkingLevel: 'HIGH' } },
+			}),
+			undefined,
+		);
+		// Non-helium models pass through untouched
+		assert.equal(
+			ensureGeminiThinkingLevel({
+				model: HYDROGEN,
+				config: { thinkingConfig: { includeThoughts: true, thinkingBudget: -1 } },
+			}),
+			undefined,
+		);
 	});
 
 	test('records HTTP >= 400 in telemetry without prompt text and clears UI status on 200 or successful message_end', async () => {

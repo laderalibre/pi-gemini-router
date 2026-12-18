@@ -1,10 +1,10 @@
 # pi-gemini-router
 
-A complexity-aware virtual model (`gemini-router/auto`) for [Pi](https://pi.dev) that routes between **Gemini 4 Neon** and **Gemini 4 Hydrogen** using Google's **Decisions API** (Gemini Decision 2 on Vertex AI, Gemini Decision 1 elsewhere) — while preserving Gemini 4's implicit KV cache.
+A complexity-aware virtual model (`gemini-router/auto`) for [Pi](https://pi.dev) that routes between **Gemini 4 Neon** and **Gemini Helium** (falling back to **Gemini 4 Hydrogen** if Helium is not yet in the Pi model catalog) using Google's **Decisions API** (Gemini Decision 2 on Vertex AI, Gemini Decision 1 elsewhere) — while preserving Gemini's implicit KV cache.
 
-Built for all three ways to run Gemini 4 in Pi:
+Built for all three ways to run Gemini 4 / Helium in Pi:
 
-1. **Google AI Ultra subscription** (`google-ai-ultra`) — stretch your shared monthly pilot quota by saving `gemini-4-neon` for complex planning and running routine work and implementation on `gemini-4-hydrogen`.
+1. **Google AI Ultra subscription** (`google-ai-ultra`) — stretch your shared monthly pilot quota by saving `gemini-4-neon` for complex planning and running routine work and implementation on `gemini-helium` (or `gemini-4-hydrogen`).
 2. **Google Cloud Vertex AI** (`google-vertex`) — classification and inference both run in your Google Cloud project with the same credentials (ADC).
 3. **Gemini Developer API** (`google`) — one `GEMINI_API_KEY` (or `/login google`, backed by your Google AI Pro/Ultra monthly Cloud credits) for both routing and inference.
 
@@ -27,21 +27,22 @@ Instead of manually switching models with `/model` (or paying an LLM to classify
 
 | Phase | Classifier Tier | Physical Model | Thinking Level | Behavior |
 |---|---|---|---|---|
-| `planning` | `quick` | `gemini-4-hydrogen` | `low` | Used for greetings, simple questions, or trivial edits (unless Hydrogen KV cache is already warm at `high`) |
-| `planning` | `standard` | `gemini-4-hydrogen` | `high` | Default for ordinary coding, SQL/data work, bug fixes, and reviews |
+| `planning` | `quick` | `gemini-helium` *(or `gemini-4-hydrogen`)* | `low` | Used for greetings, simple questions, or trivial edits (unless the exec model's KV cache is already warm at `high`) |
+| `planning` | `standard` | `gemini-helium` *(or `gemini-4-hydrogen`)* | `high` | Default for ordinary coding, SQL/data work, bug fixes, and reviews |
 | `planning` | `complex` | `gemini-4-neon` | `high` (`xhigh` opt-in) | Architecture design, subtle debugging, cross-cutting refactors, multi-step planning |
-| `implementation` | `complex` → edit | `gemini-4-hydrogen` | `high` | Automatically steps down after Neon's first successful `edit` or `write` tool call (including nested calls) |
-| `direct` | — | `gemini-4-hydrogen` | `low` | Compaction summaries and out-of-loop calls |
+| `implementation` | `complex` → edit | `gemini-helium` *(or `gemini-4-hydrogen`)* | `high` | Automatically steps down after Neon's first successful `edit` or `write` tool call (including nested calls) |
+| `direct` | — | `gemini-helium` *(or `gemini-4-hydrogen`)* | `low` | Compaction summaries and out-of-loop calls |
 
-### KV cache preservation in Gemini 4
+### KV cache preservation in Gemini 4 & Helium
 
-In Gemini 4, the implicit KV cache is keyed by **`(model, thinking_level)`**. Changing `thinkingLevel` from `high` to `low` on a quick follow-up (`"ok"`, `"looks good"`) invalidates the cached prefix and forces a full re-prefill.
+In Gemini 4 and Helium, the implicit KV cache is keyed by **`(model, thinking_level)`**. Changing `thinkingLevel` from `high` to `low` on a quick follow-up (`"ok"`, `"looks good"`) invalidates the cached prefix and forces a full re-prefill.
 
 `pi-gemini-router` avoids unnecessary cache misses:
-- **Hydrogen warm-high lock:** once Hydrogen is warm at `high`, `quick` follow-ups stay at `high` until `600 s` (10 min) of idle time, compaction, or `/router reset`.
+- **Exec model warm-high lock:** once `gemini-helium` (or `gemini-4-hydrogen`) is warm at `high`, `quick` follow-ups stay at `high` until `600 s` (10 min) of idle time, compaction, or `/router reset`.
 - **Neon session continuity:** consecutive turns while Neon's cache is warm (`< 180 s` since the end of the last successful assistant turn and no compaction) stay on Neon without re-classifying.
 - **`xhigh` opt-in:** Neon uses `high` by default and honors `xhigh` when explicitly selected in Pi (and steps back down to `high` if you lower it on the next turn).
-- **Cross-model `thoughtSignature` safety:** automatically injects `skip_thought_signature_validator` on `before_provider_request` for `google-vertex` and `google` when stepping down from Neon to Hydrogen mid-tool-loop (avoiding HTTP 400). `google-ai-ultra` (`google-interactions`) handles this natively.
+- **Cross-model `thoughtSignature` safety:** automatically injects `skip_thought_signature_validator` on `before_provider_request` for `google-vertex` and `google` when stepping down from Neon to Helium/Hydrogen mid-tool-loop (avoiding HTTP 400). `google-ai-ultra` (`google-interactions`) handles this natively.
+- **Helium `thinkingLevel` compatibility (`pi-ai` v1.10.0):** on `google-vertex` and `google`, rewrites `thinkingBudget` to `thinkingLevel` when `pi-ai` does not yet detect `gemini-helium` as a `thinkingLevel` model.
 
 See [docs/architecture.md](docs/architecture.md) for the full state machine and design details.
 
@@ -99,7 +100,45 @@ pi -e git:github.com/laderalibre/pi-gemini-router --model gemini-router/auto
 ### Mode 3: Gemini Developer API Key (AI Studio / Google AI Pro or Ultra credits)
 
 1. Claim your monthly Google Cloud credits in [Google AI Studio](https://aistudio.google.com/) ($10/mo on Pro, $40/mo on Ultra 5x, $100/mo on Ultra 20x) or use an existing paid Gemini API key.
-2. Export `GEMINI_API_KEY` or run `/login google` in Pi. The router uses the same key for both `gemini-decision-1` and `google/gemini-4-neon` + `google/gemini-4-hydrogen`.
+2. Export `GEMINI_API_KEY` or run `/login google` in Pi. The router uses the same key for both `gemini-decision-1` and `google/gemini-4-neon` + `google/gemini-helium` (or `google/gemini-4-hydrogen`).
+
+### Using `gemini-helium` on Pi v1.10.0 before it lands in the built-in catalog
+
+If `pi --list-models helium` returns no matches, add `gemini-helium` to `~/.pi/agent/models.json` for your provider (`google-vertex` and/or `google`):
+
+```json
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "google-vertex": {
+      "models": [
+        {
+          "id": "gemini-helium",
+          "name": "Gemini Helium",
+          "api": "google-vertex",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "cost": { "input": 1.5, "output": 7.5, "cacheRead": 0.075, "cacheWrite": 0 },
+          "contextWindow": 1048576,
+          "maxTokens": 65536,
+          "thinkingLevelMap": {
+            "off": null,
+            "minimal": "minimal",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": null
+          },
+          "compat": { "supportsStrictMode": true }
+        }
+      ]
+    }
+  }
+}
+```
+
+> Note: until Pi's built-in catalog adds `gemini-helium`, `pi-gemini-router` automatically falls back to `gemini-4-hydrogen` if `gemini-helium` is not registered, and patches `thinkingConfig.thinkingLevel` + `thoughtSignature` + `supportsStrictMode` compatibility cleanly when it is.
 
 ---
 

@@ -5,6 +5,8 @@ All notable changes to `pi-gemini-router` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Prefer `gemini-helium` for `standard`, `quick`, `implementation`, and `direct` routing, falling back automatically to `gemini-4-hydrogen` when `gemini-helium` is not registered in Pi's model catalog.
+- Added `ensureGeminiThinkingLevel` workaround on `before_provider_request` so `gemini-helium` works on `google-vertex` and `google` in `@earendil-works/pi-ai` v1.10.0 (which otherwise sends `thinkingBudget` instead of `thinkingLevel`).
 - With `google-vertex` on Application Default Credentials, classification now runs on Vertex AI with `gemini-decision-2` (Preview), using the same identity and project as inference. No AI Studio API key is needed in this mode.
 - Separate tier thresholds for `gemini-decision-2` (`complex >= 0.40`, `quick >= 0.60`).
 

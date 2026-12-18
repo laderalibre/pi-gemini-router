@@ -1,7 +1,7 @@
 {
   "name": "pi-gemini-router",
   "version": "1.0.0",
-  "description": "Complexity router for Gemini 4 in Pi using Gemini Decision 1 (Neon -> Hydrogen) with KV-cache preservation across Google AI Ultra, Vertex AI, and Gemini API",
+  "description": "Complexity router for Gemini in Pi using Gemini Decision 1/2 (Neon -> Helium) with KV-cache preservation across Google AI Ultra, Vertex AI, and Gemini API",
   "author": "Anibal Ladera (@laderalibre)",
   "type": "module",
   "license": "MIT",
