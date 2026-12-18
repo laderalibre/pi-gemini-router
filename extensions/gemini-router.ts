@@ -1,10 +1,11 @@
 /**
- * Complexity router for Gemini 4 in Pi (`gemini-router/auto`).
+ * Complexity router for Gemini in Pi (`gemini-router/auto`).
  *
- * Classifies incoming user requests with the Decisions API (0 output tokens): `gemini-decision-2` on
- * Vertex AI when `google-vertex` runs on ADC, `gemini-decision-1` on the Gemini Developer API otherwise,
- * and routes between `gemini-4-neon` (complex planning) and `gemini-4-hydrogen` (standard / quick
- * / implementation), preserving Gemini 4's implicit KV cache keyed by `(model, thinking_level)`.
+ * Classifies incoming user requests with `gemini-decision-2` via the Decisions API (0 output tokens):
+ * on Vertex AI when `google-vertex` runs on ADC, or on the Gemini Developer API otherwise,
+ * and routes between `gemini-4-neon` (complex planning) and `gemini-helium` (standard / quick /
+ * implementation, falling back to `gemini-4-hydrogen` if `gemini-helium` is not yet in the Pi model
+ * catalog), preserving implicit KV caches keyed by `(model, thinking_level)`.
  *
  * Supported providers (auto-detected via `ctx.modelRegistry` in priority order):
  *   1. `google-ai-ultra`  (Google AI Ultra subscription in Pi)
@@ -13,7 +14,7 @@
  *
  * Override priority with `GEMINI_ROUTER_PROVIDER=google-vertex|google-ai-ultra|google`.
  *
- * Classifier API key resolution (`gemini-decision-1`, not used with `google-vertex` + ADC):
+ * Classifier API key resolution (`gemini-decision-2` on Developer API, not used with `google-vertex` + ADC):
  *   1. `GEMINI_DECISIONS_API_KEY` env var (recommended for Ultra/Vertex users so `google` chat
  *      models are not implicitly activated)
  *   2. `~/.config/pi/gemini-decisions-api-key`
@@ -22,7 +23,7 @@
  *   5. Stored `/login google` credential via `ctx.modelRegistry.getApiKeyForProvider("google")`
  *
  * If no key is configured, or the classifier fails/times out, the router safely falls back to
- * `"standard"` (`gemini-4-hydrogen`, `high`).
+ * `"standard"` (`gemini-helium` or `gemini-4-hydrogen`, `high`).
  */
 
 import { createHash, createSign } from "node:crypto";
@@ -34,19 +35,19 @@ import type { ExtensionAPI, ExtensionContext, ModelRoute, ModelRouteRequest } fr
 
 export const PROVIDERS = ["google-ai-ultra", "google-vertex", "google"] as const;
 const NEON = "gemini-4-neon";
+const HELIUM = "gemini-helium";
 const HYDROGEN = "gemini-4-hydrogen";
+const EXEC_MODELS = [HELIUM, HYDROGEN] as const;
 
 const GEMINI_DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions";
-const GEMINI_DECISION_MODEL = "gemini-decision-1";
-// Vertex AI only serves `gemini-decision-2`, whose probabilities need their own thresholds.
-const VERTEX_DECISION_MODEL = "gemini-decision-2";
+const GEMINI_DECISION_MODEL = "gemini-decision-2";
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const DEFAULT_ADC_FILE = join(homedir(), ".config", "gcloud", "application_default_credentials.json");
 const DECISIONS_KEY_FILE = join(homedir(), ".config", "pi", "gemini-decisions-api-key");
 const GEMINI_API_KEY_FILE = join(homedir(), ".config", "pi", "gemini-api-key");
 const CLASSIFY_TIMEOUT_MS = 4_000;
 const NEON_CACHE_IDLE_TTL_MS = 180_000;
-const HYDROGEN_CACHE_IDLE_TTL_MS = 600_000;
+const EXEC_CACHE_IDLE_TTL_MS = 600_000;
 
 const EDIT_TOOLS = new Set(["edit", "write"]);
 const TIERS = ["quick", "standard", "complex"] as const;
@@ -54,9 +55,9 @@ interface TierThresholds {
 	complex: number;
 	quick: number;
 }
-const DEVELOPER_THRESHOLDS: TierThresholds = { complex: 0.45, quick: 0.6 };
-export const VERTEX_THRESHOLDS: TierThresholds = { complex: 0.4, quick: 0.6 };
-const GEMINI_THOUGHT_SIGNATURE_MODEL_RE = /^gemini(?:-live)?-(?:[3-9]|[1-9]\d)(?:\b|-)/i;
+export const DECISION_THRESHOLDS: TierThresholds = { complex: 0.4, quick: 0.6 };
+const GEMINI_THOUGHT_SIGNATURE_MODEL_RE = /^gemini(?:-live)?-(?:(?:[3-9]|[1-9]\d)(?:\b|-)|helium(?:\b|-))/i;
+const GEMINI_THINKING_LEVEL_ONLY_MODEL_RE = /^gemini-helium(?:\b|-)/i;
 const ROUTER_RESET_ENTRY_TYPE = "gemini-router-reset";
 const DEFAULT_TELEMETRY_PATH = join(homedir(), ".pi", "agent", "logs", "gemini-router-telemetry.jsonl");
 
@@ -90,8 +91,8 @@ interface RouterProfile {
 	provider: string;
 	id: string;
 	name: string;
-	modelsByTier: Record<Tier, string>;
-	execModel: string;
+	complexModel: string;
+	execModels: readonly string[];
 }
 
 export interface RouterDeps {
@@ -194,10 +195,16 @@ function resolveProfileModels(
 	let partial: ResolvedModels | undefined;
 
 	for (const provider of providers) {
-		const rawComplex = ctx.modelRegistry.find(provider, profile.modelsByTier.complex);
-		const rawExec = ctx.modelRegistry.find(provider, profile.execModel);
+		const rawComplex = ctx.modelRegistry.find(provider, profile.complexModel);
 		const complex = rawComplex && ctx.modelRegistry.hasConfiguredAuth(rawComplex) ? rawComplex : undefined;
-		const exec = rawExec && ctx.modelRegistry.hasConfiguredAuth(rawExec) ? rawExec : undefined;
+		let exec: Model<Api> | undefined;
+		for (const candidateId of profile.execModels) {
+			const rawExec = ctx.modelRegistry.find(provider, candidateId);
+			if (rawExec && ctx.modelRegistry.hasConfiguredAuth(rawExec)) {
+				exec = rawExec;
+				break;
+			}
+		}
 
 		if (complex && exec) {
 			return { provider, complex, exec };
@@ -209,7 +216,7 @@ function resolveProfileModels(
 
 	if (partial) return partial;
 	throw new Error(
-		`No Gemini router models (${profile.modelsByTier.complex} / ${profile.execModel}) are available for providers: ${providers.join(", ")}`,
+		`No Gemini router models (${profile.complexModel} / ${profile.execModels.join(" | ")}) are available for providers: ${providers.join(", ")}`,
 	);
 }
 
@@ -432,18 +439,18 @@ function vertexTarget(access: VertexAccess): DecisionTarget {
 	const host = location === "global" ? "aiplatform.googleapis.com" : `aiplatform.${location}.rep.googleapis.com`;
 	return {
 		url: `https://${host}/v1beta1/projects/${encodeURIComponent(access.project)}/locations/${location}/decisions`,
-		model: VERTEX_DECISION_MODEL,
+		model: GEMINI_DECISION_MODEL,
 		headers: {
 			authorization: `Bearer ${access.token}`,
 			...(access.quotaProject ? { "x-goog-user-project": access.quotaProject } : {}),
 		},
-		thresholds: VERTEX_THRESHOLDS,
+		thresholds: DECISION_THRESHOLDS,
 	};
 }
 
 export function parseDecisionAnswer(
 	answer: unknown,
-	thresholds: TierThresholds = DEVELOPER_THRESHOLDS,
+	thresholds: TierThresholds = DECISION_THRESHOLDS,
 ): { tier: Tier; probs: Record<Tier, number> } | undefined {
 	if (!answer || typeof answer !== "object") return undefined;
 	const record = answer as { type?: unknown; probabilities?: Record<string, unknown> };
@@ -527,7 +534,7 @@ export async function classifyPrompt(
 		} catch {
 			// ADC is configured but failed: stay on Vertex instead of sending the prompt elsewhere.
 			throwIfAborted();
-			classifier = VERTEX_DECISION_MODEL;
+			classifier = GEMINI_DECISION_MODEL;
 			return fail("vertex_auth");
 		}
 		throwIfAborted();
@@ -542,7 +549,7 @@ export async function classifyPrompt(
 			url: GEMINI_DECISIONS_URL,
 			model: GEMINI_DECISION_MODEL,
 			headers: { "x-goog-api-key": apiKey },
-			thresholds: DEVELOPER_THRESHOLDS,
+			thresholds: DECISION_THRESHOLDS,
 		};
 		timeoutSignal = AbortSignal.timeout(timeoutMs);
 	}
@@ -675,9 +682,9 @@ function registerGeminiRouter(
 	profile: RouterProfile,
 	deps: RouterDeps,
 	onClassify: (result: ClassifyResult) => void,
-	onRouterUsed: () => void,
+	onRoute: (modelId: string, thinkingLevel: ThinkingLevel) => void,
 ) {
-	const complexModelId = profile.modelsByTier.complex;
+	const complexModelId = profile.complexModel;
 
 	pi.registerVirtualModel<RouterState>({
 		provider: profile.provider,
@@ -687,15 +694,14 @@ function registerGeminiRouter(
 		contextWindow: 1_048_576,
 		maxTokens: 65_536,
 		async route(request, ctx) {
-			onRouterUsed();
 			const { hasAssistant, lastEndMs, inputTokens, cacheRead } = latestSuccessfulAssistantSignals(request.messages);
 			const nowMs = deps.now ? deps.now() : Date.now();
 			const idleMs = lastEndMs !== undefined && nowMs >= lastEndMs ? nowMs - lastEndMs : undefined;
 			const compacted = hasCacheInvalidationInBranch(ctx);
 			const neonCacheWarm =
 				hasAssistant && !compacted && (idleMs === undefined || idleMs < NEON_CACHE_IDLE_TTL_MS);
-			const hydroCacheWarm =
-				hasAssistant && !compacted && (idleMs === undefined || idleMs < HYDROGEN_CACHE_IDLE_TTL_MS);
+			const execCacheWarm =
+				hasAssistant && !compacted && (idleMs === undefined || idleMs < EXEC_CACHE_IDLE_TTL_MS);
 
 			const emit = (
 				model: Model<Api>,
@@ -703,6 +709,7 @@ function registerGeminiRouter(
 				thinkingLevel: ThinkingLevel = thinkingLevelFor(state, request.thinkingLevel),
 				extra: Partial<TelemetryEvent> = {},
 			): ModelRoute<RouterState> => {
+				onRoute(model.id, thinkingLevel);
 				const sessionId = ctx.sessionManager.getSessionId?.();
 				recordTelemetry(deps, {
 					event: "route",
@@ -737,7 +744,9 @@ function registerGeminiRouter(
 			}
 
 			const execModel = resolved.exec!;
+			const execModelId = execModel.id;
 			const complexModel = resolved.complex!;
+			const modelIdForTier = (tier: Tier) => (tier === "complex" ? complexModelId : execModelId);
 			const modelForId = (id: string) => (id === complexModelId ? complexModel : execModel);
 
 			if (request.reason === "direct") return emit(execModel, undefined, "low");
@@ -749,11 +758,11 @@ function registerGeminiRouter(
 				!resetRequested &&
 				state &&
 				(state.phase === "implementation"
-					? state.model === profile.execModel
-					: state.phase === "planning" && profile.modelsByTier[state.tier] === state.model);
+					? state.model === execModelId
+					: state.phase === "planning" && modelIdForTier(state.tier) === state.model);
 
 			const plan = (tier: Tier, extra?: Partial<TelemetryEvent>) => {
-				const model = profile.modelsByTier[tier];
+				const model = modelIdForTier(tier);
 				const next = withResetEpoch({ phase: "planning", tier, model, provider: resolved.provider }, epoch);
 				return emit(modelForId(model), next, undefined, extra);
 			};
@@ -782,7 +791,7 @@ function registerGeminiRouter(
 					prevThinking !== desired &&
 					request.previous?.model?.id === modelId &&
 					(PROVIDERS as readonly string[]).includes(request.previous.model.provider) &&
-					!(modelId === profile.execModel && prevThinking === "low" && desired === "high")
+					!(modelId === execModelId && prevThinking === "low" && desired === "high")
 				) {
 					return prevThinking;
 				}
@@ -809,13 +818,13 @@ function registerGeminiRouter(
 					!resetRequested && sameProvider && prev!.id === complexModelId && !neonCacheWarm && hasAssistant
 						? { ...meta, ...(compacted ? { compactionInvalidated: true } : { ttlExpired: true }) }
 						: meta;
-				const prevHydroWarmHigh =
+				const prevExecWarmHigh =
 					!resetRequested &&
 					sameProvider &&
-					prev!.id === profile.execModel &&
+					prev!.id === execModelId &&
 					request.previous?.thinkingLevel === "high" &&
-					hydroCacheWarm;
-				if (tier === "quick" && prevHydroWarmHigh) {
+					execCacheWarm;
+				if (tier === "quick" && prevExecWarmHigh) {
 					return plan("standard", { ...coldMeta, cachePreserved: true });
 				}
 				return plan(tier, coldMeta);
@@ -830,7 +839,7 @@ function registerGeminiRouter(
 			}
 
 			if (request.reason === "user") {
-				if (state.model !== profile.execModel) {
+				if (state.model !== execModelId) {
 					if (!neonCacheWarm) {
 						const { tier, meta } = await classify();
 						return plan(tier, {
@@ -852,19 +861,19 @@ function registerGeminiRouter(
 					);
 				}
 				const { tier, meta } = await classify();
-				// Gemini 4 KV cache is keyed by (model, thinking_level): keep Hydrogen warm at `high`
-				// on quick follow-ups instead of dropping to `low` and invalidating the prefix.
-				const keepWarmHigh = tier === "quick" && state.tier !== "quick" && hydroCacheWarm;
+				// Gemini 4 / Helium KV cache is keyed by (model, thinking_level): keep the exec model warm at
+				// `high` on quick follow-ups instead of dropping to `low` and invalidating the prefix.
+				const keepWarmHigh = tier === "quick" && state.tier !== "quick" && execCacheWarm;
 				const effectiveTier: Tier = keepWarmHigh ? "standard" : tier;
 				const extra = keepWarmHigh
 					? { ...meta, cachePreserved: true }
-					: tier === "quick" && state.tier !== "quick" && !hydroCacheWarm && hasAssistant
+					: tier === "quick" && state.tier !== "quick" && !execCacheWarm && hasAssistant
 						? { ...meta, ...(compacted ? { compactionInvalidated: true } : { ttlExpired: true }) }
 						: meta;
 				if (
 					state.phase === "planning" &&
 					state.tier === effectiveTier &&
-					state.model === profile.modelsByTier[effectiveTier] &&
+					state.model === modelIdForTier(effectiveTier) &&
 					state.provider === resolved.provider &&
 					(state.resetEpoch ?? 0) === epoch
 				) {
@@ -873,11 +882,11 @@ function registerGeminiRouter(
 				return plan(effectiveTier, extra);
 			}
 
-			if (state.phase === "planning" && state.model !== profile.execModel && editedThisTurn(request.messages)) {
+			if (state.phase === "planning" && state.model !== execModelId && editedThisTurn(request.messages)) {
 				const nextState: RouterState = {
 					phase: "implementation",
 					tier: state.tier,
-					model: profile.execModel,
+					model: execModelId,
 					provider: resolved.provider,
 				};
 				return emit(execModel, withResetEpoch(nextState, epoch));
@@ -894,14 +903,49 @@ function registerGeminiRouter(
 
 const AUTO_CONFIG = {
 	id: "auto",
-	name: "Auto Gemini (Neon -> Hydrogen)",
-	modelsByTier: {
-		complex: NEON,
-		standard: HYDROGEN,
-		quick: HYDROGEN,
-	},
-	execModel: HYDROGEN,
+	name: "Auto Gemini (Neon -> Helium)",
+	complexModel: NEON,
+	execModels: EXEC_MODELS,
 } as const;
+
+const GOOGLE_THINKING_LEVELS: Record<ThinkingLevel, string> = {
+	low: "LOW",
+	medium: "MEDIUM",
+	high: "HIGH",
+	xhigh: "XHIGH",
+};
+
+/**
+ * Workaround for `@earendil-works/pi-ai` v1.10.0 on `google-vertex` and `google`:
+ * `usesGoogleThinkingLevel()` requires a numeric Gemini version (`gemini-3` / `gemini-4`),
+ * so `gemini-helium` falls through to `thinkingBudget: -1`, which Vertex AI and Gemini API
+ * reject with HTTP 400. Rewrites `thinkingBudget` to `thinkingLevel` until `pi-ai` sends
+ * `thinkingLevel` natively (a no-op once `thinkingLevel` is already present).
+ */
+export function ensureGeminiThinkingLevel(payload: unknown, thinkingLevel: ThinkingLevel = "high"): unknown {
+	if (!payload || typeof payload !== "object") return undefined;
+	const record = payload as { model?: unknown; config?: unknown };
+	if (typeof record.model !== "string" || !GEMINI_THINKING_LEVEL_ONLY_MODEL_RE.test(record.model.trim())) {
+		return undefined;
+	}
+	if (!record.config || typeof record.config !== "object") return undefined;
+	const config = record.config as { thinkingConfig?: unknown };
+	if (!config.thinkingConfig || typeof config.thinkingConfig !== "object") return undefined;
+	const tc = config.thinkingConfig as Record<string, unknown>;
+	if (tc.thinkingLevel !== undefined || tc.thinkingBudget === undefined) return undefined;
+
+	const { thinkingBudget: _dropped, ...restTc } = tc;
+	return {
+		...record,
+		config: {
+			...config,
+			thinkingConfig: {
+				...restTc,
+				thinkingLevel: GOOGLE_THINKING_LEVELS[thinkingLevel] ?? "HIGH",
+			},
+		},
+	};
+}
 
 function isGeminiThoughtSignatureModel(modelId: unknown): boolean {
 	return typeof modelId === "string" && GEMINI_THOUGHT_SIGNATURE_MODEL_RE.test(modelId.trim());
@@ -909,10 +953,10 @@ function isGeminiThoughtSignatureModel(modelId: unknown): boolean {
 
 /**
  * Workaround for `google-vertex` and `google` (`google-generative-ai`) in `@earendil-works/pi-ai`:
- * when switching between Gemini 3+/4+ models in the same conversation (e.g. neon -> hydrogen after
- * edit/write), `pi-ai` strips `thoughtSignature` from prior `functionCall` parts, causing HTTP 400.
- * `google-ai-ultra` (`google-interactions`) uses `input` instead of `contents` and handles this
- * natively, so it passes through untouched.
+ * when switching between Gemini 3+/4+/Helium models in the same conversation (e.g. neon -> helium
+ * after edit/write), `pi-ai` strips `thoughtSignature` from prior `functionCall` parts, causing
+ * HTTP 400. `google-ai-ultra` (`google-interactions`) uses `input` instead of `contents` and
+ * handles this natively, so it passes through untouched.
  */
 export function ensureGeminiThoughtSignatures(payload: unknown): unknown {
 	if (!payload || typeof payload !== "object") return undefined;
@@ -962,7 +1006,7 @@ function lastAssistantModel(ctx: ExtensionContext): string | undefined {
 
 export function registerRouterExtension(pi: ExtensionAPI, deps: RouterDeps = {}) {
 	let lastClassify: ClassifyResult | undefined;
-	let routerUsedInSession = false;
+	let lastRouted: { modelId: string; thinkingLevel: ThinkingLevel } | undefined;
 	let hasErrorStatus = false;
 
 	registerGeminiRouter(
@@ -972,8 +1016,8 @@ export function registerRouterExtension(pi: ExtensionAPI, deps: RouterDeps = {})
 		(result) => {
 			lastClassify = result;
 		},
-		() => {
-			routerUsedInSession = true;
+		(modelId, thinkingLevel) => {
+			lastRouted = { modelId, thinkingLevel };
 		},
 	);
 
@@ -983,8 +1027,13 @@ export function registerRouterExtension(pi: ExtensionAPI, deps: RouterDeps = {})
 		void (deps.getVertexAccess ?? resolveVertexAccess)(ctx).catch(() => undefined);
 	});
 	pi.on("before_provider_request", (event, ctx) => {
-		if (ctx.model?.provider !== "gemini-router" && !routerUsedInSession) return undefined;
-		return ensureGeminiThoughtSignatures(event.payload);
+		if (ctx.model?.provider !== "gemini-router" && !lastRouted) return undefined;
+		const payloadModel =
+			event.payload && typeof event.payload === "object" ? (event.payload as { model?: unknown }).model : undefined;
+		const routedLevel = lastRouted && lastRouted.modelId === payloadModel ? lastRouted.thinkingLevel : undefined;
+		const withThinking = ensureGeminiThinkingLevel(event.payload, routedLevel);
+		const withSigs = ensureGeminiThoughtSignatures(withThinking ?? event.payload);
+		return withSigs ?? withThinking;
 	});
 
 	pi.on("after_provider_response", (event, ctx) => {
